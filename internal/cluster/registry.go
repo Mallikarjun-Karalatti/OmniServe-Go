@@ -21,6 +21,15 @@ var (
 	ErrNilResponseChan    = errors.New("request response channel is nil")
 )
 
+type healthState int
+
+const (
+	healthIdle healthState = iota
+	healthRunning
+	healthStopping
+	healthStopped
+)
+
 // ClusterRegistry manages all registered inference backends and background health checks.
 type ClusterRegistry struct {
 	mu         sync.RWMutex
@@ -31,9 +40,14 @@ type ClusterRegistry struct {
 	httpClient *http.Client
 
 	roundRobinIdx uint64
-	healthTicker  *time.Ticker
-	stopCh        chan struct{}
-	wg            sync.WaitGroup
+
+	// Health-check lifecycle fields guarded by healthMu. Never hold healthMu and mu together.
+	healthInterval time.Duration
+	healthMu       sync.Mutex
+	healthState    healthState
+	healthCancel   context.CancelFunc
+	healthDone     chan struct{}
+	healthWG       sync.WaitGroup
 }
 
 // NewClusterRegistry creates a new cluster manager.
@@ -46,7 +60,9 @@ func NewClusterRegistry(ring *router.HashRing, metrics *telemetry.MetricsCollect
 		httpClient: &http.Client{
 			Timeout: 1500 * time.Millisecond,
 		},
-		stopCh: make(chan struct{}),
+		healthInterval: 2 * time.Second,
+		healthState:    healthIdle,
+		healthDone:     make(chan struct{}),
 	}
 	return cr
 }
@@ -161,33 +177,78 @@ func (c *ClusterRegistry) SelectWorker(prefixHash uint64, strategy string) (*Wor
 	}
 }
 
-// StartHealthChecks starts the background health check loop (ping every 2s).
+// StartHealthChecks starts the background health check loop (ping every 2s by default).
+// StartHealthChecks is idempotent while running and a no-op once Stop has been called
+// or after the health-check loop has started and exited on parent cancellation.
 func (c *ClusterRegistry) StartHealthChecks(ctx context.Context) {
-	c.healthTicker = time.NewTicker(2 * time.Second)
-	c.wg.Add(1)
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
-	go func() {
-		defer c.wg.Done()
+	c.healthMu.Lock()
+	if c.healthState != healthIdle {
+		c.healthMu.Unlock()
+		return
+	}
+
+	interval := c.healthInterval
+	if interval <= 0 {
+		interval = 2 * time.Second
+	}
+
+	healthCtx, healthCancel := context.WithCancel(ctx)
+	c.healthCancel = healthCancel
+	c.healthState = healthRunning
+	c.healthWG.Add(1)
+	c.healthMu.Unlock()
+
+	go func(hctx context.Context, iv time.Duration, cancel context.CancelFunc) {
+		defer c.healthWG.Done()
+		defer cancel()
+
+		ticker := time.NewTicker(iv)
+		defer ticker.Stop()
+
 		for {
 			select {
-			case <-ctx.Done():
+			case <-hctx.Done():
 				return
-			case <-c.stopCh:
-				return
-			case <-c.healthTicker.C:
-				c.pingAllWorkers(ctx)
+			case <-ticker.C:
+				c.pingAllWorkers(hctx)
 			}
 		}
-	}()
+	}(healthCtx, interval, healthCancel)
 }
 
-// Stop stops the health checking ticker.
+// Stop terminally stops the background health check loop and cancels any in-flight
+// worker ping. Stop is safe for concurrent and repeated calls: every caller blocks
+// until shutdown is complete.
 func (c *ClusterRegistry) Stop() {
-	if c.healthTicker != nil {
-		c.healthTicker.Stop()
+	c.healthMu.Lock()
+	switch c.healthState {
+	case healthIdle:
+		c.healthState = healthStopped
+		close(c.healthDone)
+		c.healthMu.Unlock()
+		return
+	case healthRunning:
+		c.healthState = healthStopping
+		cancel := c.healthCancel
+		c.healthMu.Unlock()
+		cancel()
+	case healthStopping, healthStopped:
+		done := c.healthDone
+		c.healthMu.Unlock()
+		<-done
+		return
 	}
-	close(c.stopCh)
-	c.wg.Wait()
+
+	c.healthWG.Wait()
+
+	c.healthMu.Lock()
+	c.healthState = healthStopped
+	close(c.healthDone)
+	c.healthMu.Unlock()
 }
 
 func (c *ClusterRegistry) pingAllWorkers(ctx context.Context) {
@@ -197,6 +258,9 @@ func (c *ClusterRegistry) pingAllWorkers(ctx context.Context) {
 	c.mu.RUnlock()
 
 	for _, w := range workers {
+		if ctx.Err() != nil {
+			return
+		}
 		pingCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
 		_ = w.Ping(pingCtx, c.httpClient)
 		cancel()
