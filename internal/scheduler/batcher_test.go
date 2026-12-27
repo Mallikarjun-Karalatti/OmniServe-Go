@@ -1,0 +1,556 @@
+package scheduler
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestDynamicBatcherStopBeforeStartIsTerminal(t *testing.T) {
+	q := NewBoundedQueue(8, nil)
+	var called atomic.Int64
+
+	b := NewDynamicBatcher(q, BatchConfig{MaxBatchSize: 4, BatchTimeout: 5 * time.Millisecond},
+		func(ctx context.Context, batch []*Request) error {
+			called.Add(int64(len(batch)))
+			for _, req := range batch {
+				req.CloseResponse()
+			}
+			return nil
+		}, nil)
+
+	b.Stop()
+	// Repeated Stop before Start must be a no-op.
+	b.Stop()
+
+	// Start after Stop must be a no-op because Stop is terminal.
+	b.Start(context.Background())
+
+	if err := q.Push(&Request{ID: "after-stop", ResponseChan: make(chan StreamChunk, 1)}); err != nil {
+		t.Fatalf("unexpected push error: %v", err)
+	}
+	time.Sleep(25 * time.Millisecond)
+
+	if got := called.Load(); got != 0 {
+		t.Fatalf("expected handler not to run after terminal Stop, got %d items", got)
+	}
+	if q.Len() != 1 {
+		t.Fatalf("expected item to remain queued, got len=%d", q.Len())
+	}
+}
+
+func TestDynamicBatcherRestartAfterStopIsNoOp(t *testing.T) {
+	q := NewBoundedQueue(8, nil)
+	var called atomic.Int64
+
+	b := NewDynamicBatcher(q, BatchConfig{MaxBatchSize: 4, BatchTimeout: 5 * time.Millisecond},
+		func(ctx context.Context, batch []*Request) error {
+			called.Add(int64(len(batch)))
+			for _, req := range batch {
+				req.CloseResponse()
+			}
+			return nil
+		}, nil)
+
+	b.Start(context.Background())
+	// Idempotent Start while already running.
+	b.Start(context.Background())
+
+	req1 := &Request{ID: "r1", ResponseChan: make(chan StreamChunk, 1)}
+	if err := q.Push(req1); err != nil {
+		t.Fatalf("push failed: %v", err)
+	}
+	<-req1.ResponseChan
+	b.Stop()
+
+	// Attempting to restart must do nothing.
+	b.Start(context.Background())
+	req2 := &Request{ID: "r2", ResponseChan: make(chan StreamChunk, 1)}
+	if err := q.Push(req2); err != nil {
+		t.Fatalf("push failed: %v", err)
+	}
+	time.Sleep(25 * time.Millisecond)
+
+	if got := called.Load(); got != 1 {
+		t.Fatalf("expected only 1 request processed before terminal Stop, got %d", got)
+	}
+	if q.Len() != 1 {
+		t.Fatalf("expected r2 to stay in queue after restart attempt, got len=%d", q.Len())
+	}
+}
+
+func TestDynamicBatcherMultipleConcurrentStopCallersWait(t *testing.T) {
+	q := NewBoundedQueue(8, nil)
+	inHandler := make(chan struct{})
+	releaseHandler := make(chan struct{})
+	var handlerFinished atomic.Bool
+
+	b := NewDynamicBatcher(q, BatchConfig{MaxBatchSize: 1, BatchTimeout: 50 * time.Millisecond},
+		func(ctx context.Context, batch []*Request) error {
+			close(inHandler)
+			<-releaseHandler
+			handlerFinished.Store(true)
+			for _, req := range batch {
+				req.CloseResponse()
+			}
+			return nil
+		}, nil)
+
+	b.Start(context.Background())
+	if err := q.Push(&Request{ID: "slow", ResponseChan: make(chan StreamChunk, 1)}); err != nil {
+		t.Fatalf("push failed: %v", err)
+	}
+	<-inHandler
+
+	const stopCallers = 6
+	returnedEarly := atomic.Bool{}
+	var wg sync.WaitGroup
+	wg.Add(stopCallers)
+	for i := 0; i < stopCallers; i++ {
+		go func() {
+			defer wg.Done()
+			b.Stop()
+			if !handlerFinished.Load() {
+				returnedEarly.Store(true)
+			}
+		}()
+	}
+
+	// Give all Stop callers time to enter Stop and block.
+	time.Sleep(25 * time.Millisecond)
+	close(releaseHandler)
+	wg.Wait()
+
+	if returnedEarly.Load() {
+		t.Fatal("at least one Stop caller returned before the in-flight handler finished")
+	}
+}
+
+func TestDynamicBatcherConcurrentStartStopRace(t *testing.T) {
+	for i := 0; i < 100; i++ {
+		q := NewBoundedQueue(16, nil)
+		b := NewDynamicBatcher(q, BatchConfig{MaxBatchSize: 4, BatchTimeout: 2 * time.Millisecond},
+			func(ctx context.Context, batch []*Request) error {
+				for _, req := range batch {
+					req.CloseResponse()
+				}
+				return nil
+			}, nil)
+
+		var wg sync.WaitGroup
+		for g := 0; g < 4; g++ {
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				b.Start(context.Background())
+			}()
+			go func() {
+				defer wg.Done()
+				b.Stop()
+			}()
+		}
+		wg.Wait()
+	}
+}
+
+func TestDynamicBatcherParentCancelDrainsWithLiveContext(t *testing.T) {
+	q := NewBoundedQueue(32, nil)
+	ctxKey := struct{ name string }{"trace"}
+	parentCtx, parentCancel := context.WithCancel(context.WithValue(context.Background(), ctxKey, "ok"))
+
+	var handlerStarted atomic.Bool
+	blockFirst := make(chan struct{})
+	releaseFirst := make(chan struct{})
+
+	var mu sync.Mutex
+	var batchSizes []int
+	var seenCancelled atomic.Bool
+	var seenBadValue atomic.Bool
+
+	b := NewDynamicBatcher(q, BatchConfig{MaxBatchSize: 4, BatchTimeout: 500 * time.Millisecond},
+		func(ctx context.Context, batch []*Request) error {
+			if ctx.Err() != nil {
+				seenCancelled.Store(true)
+			}
+			if ctx.Value(ctxKey) != "ok" {
+				seenBadValue.Store(true)
+			}
+			mu.Lock()
+			batchSizes = append(batchSizes, len(batch))
+			mu.Unlock()
+
+			if handlerStarted.CompareAndSwap(false, true) {
+				close(blockFirst)
+				<-releaseFirst
+			}
+
+			for _, req := range batch {
+				req.CloseResponse()
+			}
+			return nil
+		}, nil)
+
+	b.Start(parentCtx)
+
+	// Push 4 items to trigger the first batch immediately (fills MaxBatchSize=4).
+	reqs := make([]*Request, 0, 14)
+	for i := 0; i < 4; i++ {
+		r := &Request{ID: fmt.Sprintf("init-%d", i), ResponseChan: make(chan StreamChunk, 1)}
+		reqs = append(reqs, r)
+		_ = q.Push(r)
+	}
+	<-blockFirst
+
+	// While first batch is blocked, enqueue 10 more items and cancel parentCtx.
+	for i := 0; i < 10; i++ {
+		r := &Request{ID: fmt.Sprintf("drain-%d", i), ResponseChan: make(chan StreamChunk, 1)}
+		reqs = append(reqs, r)
+		_ = q.Push(r)
+	}
+	parentCancel()
+
+	// Release first batch and wait for full shutdown via Stop().
+	time.Sleep(15 * time.Millisecond)
+	close(releaseFirst)
+	b.Stop()
+
+	if seenCancelled.Load() {
+		t.Fatal("handler observed a cancelled dispatch context during drain")
+	}
+	if seenBadValue.Load() {
+		t.Fatal("handler did not inherit parent context values")
+	}
+
+	for _, r := range reqs {
+		select {
+		case _, ok := <-r.ResponseChan:
+			if ok {
+				t.Fatalf("expected closed ResponseChan for %s", r.ID)
+			}
+		default:
+			t.Fatalf("request %s was not completed during drain", r.ID)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	total := 0
+	for _, sz := range batchSizes {
+		if sz > 4 {
+			t.Fatalf("drained batch size %d exceeded MaxBatchSize 4", sz)
+		}
+		total += sz
+	}
+	if total != len(reqs) {
+		t.Fatalf("expected %d total drained items, got %d (batches=%v)", len(reqs), total, batchSizes)
+	}
+}
+
+func TestDynamicBatcherPartialBatchDispatchedLiveOnStop(t *testing.T) {
+	q := NewBoundedQueue(16, nil)
+	var ctxErr atomic.Value
+	var gotItems atomic.Int64
+
+	b := NewDynamicBatcher(q, BatchConfig{MaxBatchSize: 10, BatchTimeout: 10 * time.Second},
+		func(ctx context.Context, batch []*Request) error {
+			if err := ctx.Err(); err != nil {
+				ctxErr.Store(err)
+			}
+			gotItems.Add(int64(len(batch)))
+			for _, req := range batch {
+				req.CloseResponse()
+			}
+			return nil
+		}, nil)
+
+	b.Start(context.Background())
+
+	reqs := make([]*Request, 3)
+	for i := range reqs {
+		reqs[i] = &Request{ID: fmt.Sprintf("partial-%d", i), ResponseChan: make(chan StreamChunk, 1)}
+		if err := q.Push(reqs[i]); err != nil {
+			t.Fatalf("push failed: %v", err)
+		}
+	}
+
+	// Wait briefly so runLoop is blocked mid-accumulation waiting for MaxBatchSize or timeout.
+	time.Sleep(20 * time.Millisecond)
+	b.Stop()
+
+	if err := ctxErr.Load(); err != nil {
+		t.Fatalf("partial batch executed with cancelled context: %v", err)
+	}
+	if got := gotItems.Load(); got != 3 {
+		t.Fatalf("expected 3 partial items dispatched on Stop, got %d", got)
+	}
+	for _, r := range reqs {
+		if _, ok := <-r.ResponseChan; ok {
+			t.Fatalf("expected ResponseChan closed for %s", r.ID)
+		}
+	}
+}
+
+func TestDynamicBatcherHandlerErrorCompletesUncompletedRequests(t *testing.T) {
+	q := NewBoundedQueue(8, nil)
+	sentinel := errors.New("backend boom")
+
+	b := NewDynamicBatcher(q, BatchConfig{MaxBatchSize: 3, BatchTimeout: 20 * time.Millisecond},
+		func(ctx context.Context, batch []*Request) error {
+			// Simulate partial batch completion: first request succeeds and closes via helper.
+			batch[0].ResponseChan <- StreamChunk{ID: batch[0].ID, Content: "ok", IsLast: true}
+			batch[0].CloseResponse()
+			// Leave batch[1] and batch[2] open and return an error.
+			return sentinel
+		}, nil)
+
+	b.Start(context.Background())
+
+	r0 := &Request{ID: "r0", ResponseChan: make(chan StreamChunk, 2)}
+	r1 := &Request{ID: "r1", ResponseChan: make(chan StreamChunk, 2)}
+	r2 := &Request{ID: "r2", ResponseChan: make(chan StreamChunk, 2)}
+	for _, r := range []*Request{r0, r1, r2} {
+		_ = q.Push(r)
+	}
+	b.Stop()
+
+	// r0 must have its success chunk and then be closed (no overwritten error).
+	c0, ok := <-r0.ResponseChan
+	if !ok || c0.Err != nil || c0.Content != "ok" {
+		t.Fatalf("r0 unexpected first chunk: ok=%v chunk=%+v", ok, c0)
+	}
+	if _, ok := <-r0.ResponseChan; ok {
+		t.Fatal("expected r0 ResponseChan to be closed")
+	}
+
+	// r1 and r2 must receive the terminal handler error and be closed.
+	for _, r := range []*Request{r1, r2} {
+		chunk, ok := <-r.ResponseChan
+		if !ok || !chunk.IsLast || !errors.Is(chunk.Err, sentinel) {
+			t.Fatalf("%s expected terminal error %v, got ok=%v chunk=%+v", r.ID, sentinel, ok, chunk)
+		}
+		if _, ok := <-r.ResponseChan; ok {
+			t.Fatalf("expected %s ResponseChan to be closed", r.ID)
+		}
+	}
+}
+
+func TestDynamicBatcherNilHandlerCompletesAllRequests(t *testing.T) {
+	q := NewBoundedQueue(8, nil)
+	b := NewDynamicBatcher(q, BatchConfig{MaxBatchSize: 2, BatchTimeout: 20 * time.Millisecond}, nil, nil)
+	b.Start(context.Background())
+
+	r1 := &Request{ID: "r1", ResponseChan: make(chan StreamChunk, 1)}
+	r2 := &Request{ID: "r2", ResponseChan: make(chan StreamChunk, 1)}
+	_ = q.Push(r1)
+	_ = q.Push(r2)
+	b.Stop()
+
+	for _, r := range []*Request{r1, r2} {
+		chunk, ok := <-r.ResponseChan
+		if !ok || !chunk.IsLast || !errors.Is(chunk.Err, ErrNilBatchHandler) {
+			t.Fatalf("%s expected ErrNilBatchHandler, got ok=%v chunk=%+v", r.ID, ok, chunk)
+		}
+		if _, ok := <-r.ResponseChan; ok {
+			t.Fatalf("expected %s ResponseChan to be closed", r.ID)
+		}
+	}
+}
+
+func TestDynamicBatcherHandlerErrorFullResponseChanDoesNotDeadlock(t *testing.T) {
+	q := NewBoundedQueue(4, nil)
+	sentinel := errors.New("boom")
+
+	b := NewDynamicBatcher(q, BatchConfig{MaxBatchSize: 1, BatchTimeout: 10 * time.Millisecond},
+		func(ctx context.Context, batch []*Request) error {
+			// Fill the buffer so CompleteWithError cannot send the error chunk.
+			batch[0].ResponseChan <- StreamChunk{ID: batch[0].ID, Content: "prefill"}
+			return sentinel
+		}, nil)
+
+	b.Start(context.Background())
+	req := &Request{
+		ID:           "full-chan",
+		ResponseChan: make(chan StreamChunk, 1),
+		Context:      context.Background(),
+	}
+	_ = q.Push(req)
+
+	done := make(chan struct{})
+	go func() {
+		b.Stop()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Stop deadlocked while delivering error to full ResponseChan")
+	}
+
+	// Drain prefilled chunk and verify channel was still closed cleanly.
+	if _, ok := <-req.ResponseChan; !ok {
+		t.Fatal("expected prefilled chunk before close")
+	}
+	if _, ok := <-req.ResponseChan; ok {
+		t.Fatal("expected ResponseChan to be closed even when buffer was full")
+	}
+}
+
+func TestDynamicBatcherClientCancelDoesNotCancelBatchSiblings(t *testing.T) {
+	q := NewBoundedQueue(8, nil)
+	clientCtx1, cancel1 := context.WithCancel(context.Background())
+	clientCtx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+
+	var batchCtxErr atomic.Value
+	b := NewDynamicBatcher(q, BatchConfig{MaxBatchSize: 2, BatchTimeout: 50 * time.Millisecond},
+		func(ctx context.Context, batch []*Request) error {
+			if err := ctx.Err(); err != nil {
+				batchCtxErr.Store(err)
+			}
+			for _, req := range batch {
+				if req.Context.Err() == nil {
+					req.ResponseChan <- StreamChunk{ID: req.ID, Content: "completed", IsLast: true}
+				}
+				req.CloseResponse()
+			}
+			return nil
+		}, nil)
+
+	b.Start(context.Background())
+
+	r1 := &Request{ID: "cancelled", ResponseChan: make(chan StreamChunk, 1), Context: clientCtx1}
+	r2 := &Request{ID: "live", ResponseChan: make(chan StreamChunk, 1), Context: clientCtx2}
+	cancel1()
+	_ = q.Push(r1)
+	_ = q.Push(r2)
+	b.Stop()
+
+	if err := batchCtxErr.Load(); err != nil {
+		t.Fatalf("client disconnect cancelled batch dispatch context: %v", err)
+	}
+	c2, ok := <-r2.ResponseChan
+	if !ok || c2.Err != nil || c2.Content != "completed" {
+		t.Fatalf("live sibling request did not complete normally: ok=%v chunk=%+v", ok, c2)
+	}
+}
+
+func TestDynamicBatcherConcurrentConfigUpdates(t *testing.T) {
+	q := NewBoundedQueue(512, nil)
+	var processed atomic.Int64
+
+	b := NewDynamicBatcher(q, BatchConfig{MaxBatchSize: 4, BatchTimeout: 5 * time.Millisecond},
+		func(ctx context.Context, batch []*Request) error {
+			processed.Add(int64(len(batch)))
+			for _, req := range batch {
+				req.CloseResponse()
+			}
+			return nil
+		}, nil)
+
+	b.Start(context.Background())
+
+	stopCfg := make(chan struct{})
+	var cfgWG sync.WaitGroup
+	for g := 0; g < 3; g++ {
+		cfgWG.Add(1)
+		go func(id int) {
+			defer cfgWG.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stopCfg:
+					return
+				default:
+					b.UpdateConfig(BatchConfig{
+						MaxBatchSize: 1 + (i+id)%16,
+						BatchTimeout: time.Duration(1+(i%5)) * time.Millisecond,
+					})
+				}
+			}
+		}(g)
+	}
+
+	const total = 200
+	reqs := make([]*Request, total)
+	for i := 0; i < total; i++ {
+		reqs[i] = &Request{ID: fmt.Sprintf("cfg-%d", i), ResponseChan: make(chan StreamChunk, 1)}
+		if err := q.Push(reqs[i]); err != nil {
+			t.Fatalf("push %d failed: %v", i, err)
+		}
+	}
+
+	close(stopCfg)
+	cfgWG.Wait()
+	b.Stop()
+
+	if got := processed.Load(); got != total {
+		t.Fatalf("expected %d processed requests, got %d", total, got)
+	}
+	for _, r := range reqs {
+		if _, ok := <-r.ResponseChan; ok {
+			t.Fatalf("expected %s closed", r.ID)
+		}
+	}
+}
+
+func TestRequestCompletionHelpersIdempotentAndNilSafe(t *testing.T) {
+	var nilReq *Request
+	if nilReq.CloseResponse() {
+		t.Fatal("expected nil Request.CloseResponse to return false")
+	}
+	if nilReq.CompleteWithError(errors.New("err")) {
+		t.Fatal("expected nil Request.CompleteWithError to return false")
+	}
+
+	emptyReq := &Request{ID: "no-chan"}
+	if emptyReq.CloseResponse() {
+		t.Fatal("expected nil ResponseChan CloseResponse to return false")
+	}
+	if emptyReq.CompleteWithError(errors.New("err")) {
+		t.Fatal("expected nil ResponseChan CompleteWithError to return false")
+	}
+
+	r1 := &Request{ID: "close-first", ResponseChan: make(chan StreamChunk, 1)}
+	if !r1.CloseResponse() {
+		t.Fatal("expected first CloseResponse to return true")
+	}
+	if r1.CloseResponse() {
+		t.Fatal("expected second CloseResponse to return false")
+	}
+	if r1.CompleteWithError(errors.New("late")) {
+		t.Fatal("expected CompleteWithError after CloseResponse to return false")
+	}
+
+	sentinel := errors.New("fail")
+	r2 := &Request{ID: "err-first", ResponseChan: make(chan StreamChunk, 1)}
+	if !r2.CompleteWithError(sentinel) {
+		t.Fatal("expected first CompleteWithError to return true")
+	}
+	if r2.CompleteWithError(errors.New("second")) {
+		t.Fatal("expected second CompleteWithError to return false")
+	}
+	if r2.CloseResponse() {
+		t.Fatal("expected CloseResponse after CompleteWithError to return false")
+	}
+	chunk, ok := <-r2.ResponseChan
+	if !ok || !errors.Is(chunk.Err, sentinel) || !chunk.IsLast {
+		t.Fatalf("unexpected chunk: ok=%v chunk=%+v", ok, chunk)
+	}
+	if _, ok := <-r2.ResponseChan; ok {
+		t.Fatal("expected ResponseChan to be closed")
+	}
+
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r3 := &Request{ID: "ctx-cancelled", ResponseChan: make(chan StreamChunk, 1), Context: cancelledCtx}
+	if !r3.CompleteWithError(sentinel) {
+		t.Fatal("expected CompleteWithError with cancelled context to return true")
+	}
+	if _, ok := <-r3.ResponseChan; ok {
+		t.Fatal("expected cancelled request to skip error chunk and close ResponseChan")
+	}
+}
