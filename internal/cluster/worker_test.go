@@ -406,3 +406,19 @@ func TestWorkerPingHTTPDeadlineExceededRecordsFailure(t *testing.T) {
 		t.Fatalf("expected failCount=1 after DeadlineExceeded timeout, got %d", failCount)
 	}
 }
+
+func TestWorkerDecActiveWithOutcomeClientError(t *testing.T) {
+	w := NewWorkerNode("Worker-1", "http://127.0.0.1:9001", 16, true)
+	w.Breaker.RecordFailure()
+	w.Breaker.RecordFailure()
+	w.Breaker.RecordSuccess()
+
+	beforeState, beforeFail, beforeOK, beforeChange := breakerSnapshot(w.Breaker)
+	w.IncActive()
+	w.DecActiveWithOutcome(77, OutcomeClientError)
+
+	assertBreakerUnchanged(t, "OutcomeClientError", beforeState, beforeFail, beforeOK, beforeChange, w.Breaker)
+	if snap := w.Snapshot(); snap.ActiveRequests != 0 || snap.AverageLatencyMs != 0 {
+		t.Fatalf("expected active=0 latency=0 after OutcomeClientError, got %+v", snap)
+	}
+}

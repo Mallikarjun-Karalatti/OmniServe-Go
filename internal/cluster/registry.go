@@ -1,11 +1,15 @@
 package cluster
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,11 +19,48 @@ import (
 	"omniserve/internal/telemetry"
 )
 
-var (
-	ErrNoAvailableWorkers = errors.New("no healthy inference workers available in cluster")
-	ErrWorkerNotFound     = errors.New("worker not found")
-	ErrNilResponseChan    = errors.New("request response channel is nil")
+const (
+	defaultInferenceTimeout   = 30 * time.Second
+	maxUpstreamResponseBytes  = 16 << 20 // 16 MiB
+	maxUpstreamErrorBodyBytes = 4 << 10  // 4 KiB
+	maxUpstreamErrMsgBytes    = 512
 )
+
+var (
+	ErrNoAvailableWorkers        = errors.New("no healthy inference workers available in cluster")
+	ErrWorkerNotFound            = errors.New("worker not found")
+	ErrNilResponseChan           = errors.New("request response channel is nil")
+	ErrStreamingNotSupported     = errors.New("streaming upstream forwarding is not yet implemented")
+	ErrMalformedUpstreamResponse = errors.New("malformed upstream chat completion response")
+	ErrUpstreamResponseTooLarge  = errors.New("upstream response exceeded maximum allowed size")
+)
+
+// UpstreamError represents an HTTP error status returned by an inference worker.
+type UpstreamError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *UpstreamError) Error() string {
+	if e.Message != "" {
+		return fmt.Sprintf("upstream returned status %d: %s", e.StatusCode, e.Message)
+	}
+	return fmt.Sprintf("upstream returned status %d", e.StatusCode)
+}
+
+func isClientUpstreamError(err error) bool {
+	var upstreamErr *UpstreamError
+	if !errors.As(err, &upstreamErr) {
+		return false
+	}
+	code := upstreamErr.StatusCode
+	if code < 400 || code >= 500 {
+		return false
+	}
+	// 408 (Request Timeout) and 429 (Too Many Requests) indicate worker-side
+	// timeout/capacity issues and must still count as breaker failures.
+	return code != http.StatusRequestTimeout && code != http.StatusTooManyRequests
+}
 
 type healthState int
 
@@ -32,12 +73,14 @@ const (
 
 // ClusterRegistry manages all registered inference backends and background health checks.
 type ClusterRegistry struct {
-	mu         sync.RWMutex
-	workers    map[string]*WorkerNode
-	workerList []*WorkerNode
-	ring       *router.HashRing
-	metrics    *telemetry.MetricsCollector
-	httpClient *http.Client
+	mu               sync.RWMutex
+	workers          map[string]*WorkerNode
+	workerList       []*WorkerNode
+	ring             *router.HashRing
+	metrics          *telemetry.MetricsCollector
+	httpClient       *http.Client // Health checks only.
+	inferenceClient  *http.Client // Inference forwarding (no total Timeout; per-call context timeout).
+	inferenceTimeout atomic.Int64 // Per-request inference timeout in nanoseconds.
 
 	roundRobinIdx uint64
 
@@ -52,6 +95,14 @@ type ClusterRegistry struct {
 
 // NewClusterRegistry creates a new cluster manager.
 func NewClusterRegistry(ring *router.HashRing, metrics *telemetry.MetricsCollector) *ClusterRegistry {
+	var infTransport http.RoundTripper
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		cloned := base.Clone()
+		cloned.MaxIdleConnsPerHost = 64
+		cloned.IdleConnTimeout = 90 * time.Second
+		infTransport = cloned
+	}
+
 	cr := &ClusterRegistry{
 		workers:    make(map[string]*WorkerNode),
 		workerList: make([]*WorkerNode, 0),
@@ -60,11 +111,26 @@ func NewClusterRegistry(ring *router.HashRing, metrics *telemetry.MetricsCollect
 		httpClient: &http.Client{
 			Timeout: 1500 * time.Millisecond,
 		},
+		inferenceClient: &http.Client{
+			Transport: infTransport,
+			// Timeout stays 0 so per-request context deadlines control cancellation
+			// and future SSE streams are not truncated by a total client timeout.
+		},
 		healthInterval: 2 * time.Second,
 		healthState:    healthIdle,
 		healthDone:     make(chan struct{}),
 	}
+	cr.inferenceTimeout.Store(int64(defaultInferenceTimeout))
 	return cr
+}
+
+// SetInferenceTimeout configures the per-request timeout used for real upstream
+// inference calls. Non-positive values are ignored.
+func (c *ClusterRegistry) SetInferenceTimeout(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	c.inferenceTimeout.Store(int64(d))
 }
 
 // RegisterWorker adds a worker node to the registry and updates the hash ring.
@@ -388,13 +454,23 @@ func (c *ClusterRegistry) ExecuteRequest(ctx context.Context, req *scheduler.Req
 				c.metrics.DecActiveRequests(true)
 			}
 			req.CloseResponse()
-		case errors.Is(execErr, context.Canceled), errors.Is(execErr, context.DeadlineExceeded):
+		case execCtx.Err() != nil:
+			// Caller/batch cancellation or caller deadline.
 			worker.DecActiveWithOutcome(0, OutcomeCancelled)
 			if c.metrics != nil {
 				c.metrics.DecActiveRequests(false)
 			}
 			req.CloseResponse()
+		case isClientUpstreamError(execErr):
+			// Ordinary upstream 4xx (excluding 408/429) must not degrade a healthy worker.
+			worker.DecActiveWithOutcome(0, OutcomeClientError)
+			if c.metrics != nil {
+				c.metrics.DecActiveRequests(false)
+			}
+			req.CompleteWithError(execErr)
 		default:
+			// Backend failure: 5xx, 408, 429, transport error, malformed/oversized body,
+			// or registry inference timeout while caller context is still live.
 			worker.DecActiveWithOutcome(0, OutcomeFailure)
 			if c.metrics != nil {
 				c.metrics.DecActiveRequests(false)
@@ -525,8 +601,75 @@ func (c *ClusterRegistry) simulateMockInference(
 	return nil
 }
 
-// forwardRealInference forwards the request to an external vLLM or Ollama instance.
-// It currently delegates to mock fallback and never closes req.ResponseChan.
+type upstreamChatCompletionRequest struct {
+	Model       string                  `json:"model,omitempty"`
+	Messages    []scheduler.ChatMessage `json:"messages"`
+	Stream      bool                    `json:"stream"`
+	MaxTokens   int                     `json:"max_tokens,omitempty"`
+	Temperature float64                 `json:"temperature,omitempty"`
+}
+
+type upstreamChatCompletionResponse struct {
+	ID      string `json:"id"`
+	Model   string `json:"model"`
+	Choices []struct {
+		Index   int                   `json:"index"`
+		Message scheduler.ChatMessage `json:"message"`
+	} `json:"choices"`
+	Usage struct {
+		PromptTokens     int `json:"prompt_tokens"`
+		CompletionTokens int `json:"completion_tokens"`
+		TotalTokens      int `json:"total_tokens"`
+	} `json:"usage"`
+}
+
+func readBoundedBody(r io.Reader, limit int64) ([]byte, error) {
+	if r == nil {
+		return nil, nil
+	}
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, ErrUpstreamResponseTooLarge
+	}
+	return data, nil
+}
+
+func extractUpstreamErrorMessage(statusCode int, body []byte) string {
+	var envelope struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if len(body) > 0 && json.Unmarshal(body, &envelope) == nil && strings.TrimSpace(envelope.Error.Message) != "" {
+		return strings.TrimSpace(envelope.Error.Message)
+	}
+	trimmed := strings.TrimSpace(string(body))
+	if trimmed != "" {
+		if len(trimmed) > maxUpstreamErrMsgBytes {
+			trimmed = trimmed[:maxUpstreamErrMsgBytes]
+		}
+		return trimmed
+	}
+	return http.StatusText(statusCode)
+}
+
+func buildUpstreamMessages(req *scheduler.Request) []scheduler.ChatMessage {
+	if len(req.Messages) > 0 {
+		return req.Messages
+	}
+	content := req.RawPrompt
+	if content == "" {
+		content = req.Prompt
+	}
+	return []scheduler.ChatMessage{{Role: "user", Content: content}}
+}
+
+// forwardRealInference performs a non-streaming OpenAI-compatible HTTP request to
+// the selected worker backend. It never falls back to mock inference and never
+// closes req.ResponseChan (ExecuteRequest owns terminal completion).
 func (c *ClusterRegistry) forwardRealInference(
 	ctx context.Context,
 	worker *WorkerNode,
@@ -534,6 +677,130 @@ func (c *ClusterRegistry) forwardRealInference(
 	startTime time.Time,
 	isKVHit bool,
 ) error {
-	// Fallback to mock behavior if real connection fails or for tests
-	return c.simulateMockInference(ctx, worker, req, startTime, isKVHit)
+	if req == nil || req.ResponseChan == nil {
+		return ErrNilResponseChan
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if req.Stream {
+		return ErrStreamingNotSupported
+	}
+	if worker.IsSimulatedFailure() || !worker.Breaker.IsAvailable() {
+		return fmt.Errorf("worker %s circuit breaker open / unavailable", worker.WorkerID)
+	}
+
+	timeout := time.Duration(c.inferenceTimeout.Load())
+	if timeout <= 0 {
+		timeout = defaultInferenceTimeout
+	}
+	callCtx, cancelCall := context.WithTimeout(ctx, timeout)
+	defer cancelCall()
+
+	payload := upstreamChatCompletionRequest{
+		Model:       req.Model,
+		Messages:    buildUpstreamMessages(req),
+		Stream:      false,
+		MaxTokens:   req.MaxTokens,
+		Temperature: req.Temperature,
+	}
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("marshal upstream request: %w", err)
+	}
+
+	endpoint := strings.TrimRight(worker.URL, "/") + "/v1/chat/completions"
+	httpReq, err := http.NewRequestWithContext(callCtx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return fmt.Errorf("build upstream request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "application/json")
+
+	client := c.inferenceClient
+	if client == nil {
+		client = http.DefaultClient
+	}
+
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		return err
+	}
+	defer func() {
+		if resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+	}()
+
+	// Handle non-2xx before full-body reading so oversized error responses
+	// preserve their upstream HTTP status and breaker classification without
+	// allocating up to maxUpstreamResponseBytes.
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamErrorBodyBytes+1))
+		truncated := len(errBody) > maxUpstreamErrorBodyBytes
+		if truncated {
+			errBody = errBody[:maxUpstreamErrorBodyBytes]
+		}
+		msg := extractUpstreamErrorMessage(resp.StatusCode, errBody)
+		if truncated {
+			msg += " (error body truncated)"
+		}
+		return &UpstreamError{
+			StatusCode: resp.StatusCode,
+			Message:    msg,
+		}
+	}
+
+	respBody, err := readBoundedBody(resp.Body, maxUpstreamResponseBytes)
+	if err != nil {
+		if errors.Is(err, ErrUpstreamResponseTooLarge) {
+			return fmt.Errorf("%w (limit %d bytes)", err, maxUpstreamResponseBytes)
+		}
+		return fmt.Errorf("read upstream response: %w", err)
+	}
+
+	var parsed upstreamChatCompletionResponse
+	if err := json.Unmarshal(respBody, &parsed); err != nil {
+		return fmt.Errorf("%w: %v", ErrMalformedUpstreamResponse, err)
+	}
+	if len(parsed.Choices) == 0 {
+		return fmt.Errorf("%w: empty choices", ErrMalformedUpstreamResponse)
+	}
+
+	ttftDuration := time.Since(startTime)
+	if c.metrics != nil {
+		c.metrics.RecordTTFT(ttftDuration)
+		if parsed.Usage.CompletionTokens > 0 {
+			c.metrics.AddTokens(int64(parsed.Usage.CompletionTokens))
+		}
+	}
+
+	totalTokens := parsed.Usage.CompletionTokens
+	if totalTokens == 0 {
+		totalTokens = parsed.Usage.TotalTokens
+	}
+
+	chunk := scheduler.StreamChunk{
+		ID:          req.ID,
+		Content:     parsed.Choices[0].Message.Content,
+		IsLast:      true,
+		TokenIndex:  1,
+		WorkerID:    worker.WorkerID,
+		TTFT:        ttftDuration,
+		KVCacheHit:  isKVHit,
+		TotalTokens: totalTokens,
+	}
+
+	select {
+	case req.ResponseChan <- chunk:
+		return nil
+	case <-callCtx.Done():
+		return callCtx.Err()
+	}
 }

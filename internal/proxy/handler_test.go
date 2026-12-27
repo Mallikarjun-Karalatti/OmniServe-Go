@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"omniserve/internal/cluster"
 	"omniserve/internal/scheduler"
 	"omniserve/internal/telemetry"
 )
@@ -551,5 +552,73 @@ func TestStreamSSEResponseUpstreamErrorWriteErrorCancels(t *testing.T) {
 	}
 	if fw.writeHeaderCalls != 1 {
 		t.Fatalf("expected single WriteHeader call, got %d", fw.writeHeaderCalls)
+	}
+}
+
+func TestHandleChatCompletionsPropagatesModelAndRawPrompt(t *testing.T) {
+	h, q, metrics := newTestProxy(4)
+	longPrompt := strings.Repeat("p", 350)
+	payload, _ := json.Marshal(ChatCompletionRequest{
+		Model:  "custom-model",
+		Prompt: longPrompt,
+		Stream: false,
+	})
+
+	rr := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.HandleChatCompletions(rr, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(payload)))
+	}()
+
+	req := popRequest(t, q)
+	if req.Model != "custom-model" {
+		t.Fatalf("expected req.Model=custom-model, got %q", req.Model)
+	}
+	if req.RawPrompt != longPrompt {
+		t.Fatalf("expected full RawPrompt len=%d, got len=%d", len(longPrompt), len(req.RawPrompt))
+	}
+	req.ResponseChan <- scheduler.StreamChunk{ID: req.ID, Content: "ok", IsLast: true}
+	req.CloseResponse()
+	metrics.DecActiveRequests(true)
+
+	waitDone(t, done, "handler did not finish")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d body=%s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestHandleChatCompletionsNonStreamingPropagatesUpstreamStatus(t *testing.T) {
+	cases := []struct {
+		name     string
+		err      error
+		wantCode int
+	}{
+		{"400", &cluster.UpstreamError{StatusCode: http.StatusBadRequest, Message: "bad input"}, http.StatusBadRequest},
+		{"429", &cluster.UpstreamError{StatusCode: http.StatusTooManyRequests, Message: "slow down"}, http.StatusTooManyRequests},
+		{"503", &cluster.UpstreamError{StatusCode: http.StatusServiceUnavailable, Message: "down"}, http.StatusServiceUnavailable},
+		{"generic", errors.New("boom"), http.StatusInternalServerError},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, q, metrics := newTestProxy(4)
+			rr := httptest.NewRecorder()
+			done := make(chan struct{})
+
+			go func() {
+				defer close(done)
+				h.HandleChatCompletions(rr, makeChatRequest(t, context.Background(), false))
+			}()
+
+			req := popRequest(t, q)
+			req.CompleteWithError(tc.err)
+			metrics.DecActiveRequests(false)
+
+			waitDone(t, done, "handler did not return on error")
+			if rr.Code != tc.wantCode {
+				t.Fatalf("expected HTTP %d, got %d body=%s", tc.wantCode, rr.Code, rr.Body.String())
+			}
+		})
 	}
 }
