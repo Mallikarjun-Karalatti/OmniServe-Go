@@ -316,18 +316,27 @@ func (c *ClusterRegistry) ExecuteRequest(ctx context.Context, req *scheduler.Req
 
 	var execErr error
 	defer func() {
-		latencyMs := float64(time.Since(startTime).Milliseconds())
-		success := execErr == nil
-		worker.DecActive(latencyMs, success)
-		if c.metrics != nil {
-			c.metrics.DecActiveRequests(success)
-		}
-
-		if execErr == nil || errors.Is(execErr, context.Canceled) || errors.Is(execErr, context.DeadlineExceeded) {
+		switch {
+		case execErr == nil:
+			latencyMs := float64(time.Since(startTime).Milliseconds())
+			worker.DecActiveWithOutcome(latencyMs, OutcomeSuccess)
+			if c.metrics != nil {
+				c.metrics.DecActiveRequests(true)
+			}
 			req.CloseResponse()
-			return
+		case errors.Is(execErr, context.Canceled), errors.Is(execErr, context.DeadlineExceeded):
+			worker.DecActiveWithOutcome(0, OutcomeCancelled)
+			if c.metrics != nil {
+				c.metrics.DecActiveRequests(false)
+			}
+			req.CloseResponse()
+		default:
+			worker.DecActiveWithOutcome(0, OutcomeFailure)
+			if c.metrics != nil {
+				c.metrics.DecActiveRequests(false)
+			}
+			req.CompleteWithError(execErr)
 		}
-		req.CompleteWithError(execErr)
 	}()
 
 	// KV-Cache Affinity Hit Check
