@@ -240,6 +240,7 @@ func (q *BoundedQueue) Push(req *Request) error {
 }
 
 // Notify returns a channel that signals when items are pushed to the queue.
+// The channel is closed when Close is called.
 func (q *BoundedQueue) Notify() <-chan struct{} {
 	return q.notifyCh
 }
@@ -292,12 +293,14 @@ func (q *BoundedQueue) Pop(ctx context.Context) (*Request, error) {
 	}
 }
 
-// PopNowait tries to pop immediately without blocking. Returns nil if empty.
+// PopNowait tries to pop immediately without blocking.
+// After Close, it continues draining remaining items in priority/FIFO order
+// and returns nil only when the queue is empty.
 func (q *BoundedQueue) PopNowait() *Request {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	if q.closed || q.pq.Len() == 0 {
+	if q.pq.Len() == 0 {
 		return nil
 	}
 
@@ -320,12 +323,17 @@ func (q *BoundedQueue) Capacity() int {
 	return q.capacity
 }
 
-// Close closes the queue and wakes up blocked waiters.
+// Close closes the queue, wakes up all blocked Pop waiters, and closes Notify.
+// Close is idempotent and safe for concurrent calls.
 func (q *BoundedQueue) Close() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if q.closed {
+		return
+	}
 	q.closed = true
 	q.broadcastLocked()
+	close(q.notifyCh)
 }
 
 // signalOneLocked wakes the oldest waiting Pop caller, if any. Must be called with q.mu held.

@@ -209,7 +209,11 @@ func (b *DynamicBatcher) runLoop(parentCtx context.Context) {
 			case <-b.stopCh:
 				b.drainRemaining()
 				return
-			case <-b.queue.Notify():
+			case _, ok := <-b.queue.Notify():
+				if !ok {
+					b.drainRemaining()
+					return
+				}
 				firstReq = b.queue.PopNowait()
 				if firstReq == nil {
 					continue
@@ -258,7 +262,12 @@ func (b *DynamicBatcher) runLoop(parentCtx context.Context) {
 				doneCollecting = true
 			case <-timer.C:
 				doneCollecting = true
-			case <-b.queue.Notify():
+			case _, ok := <-b.queue.Notify():
+				if !ok {
+					shuttingDown = true
+					doneCollecting = true
+					break
+				}
 				// More items arrived; loop to drain.
 			}
 		}

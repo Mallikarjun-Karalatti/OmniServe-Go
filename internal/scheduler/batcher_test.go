@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"omniserve/internal/telemetry"
 )
 
 func TestDynamicBatcherStopBeforeStartIsTerminal(t *testing.T) {
@@ -552,5 +554,233 @@ func TestRequestCompletionHelpersIdempotentAndNilSafe(t *testing.T) {
 	}
 	if _, ok := <-r3.ResponseChan; ok {
 		t.Fatal("expected cancelled request to skip error chunk and close ResponseChan")
+	}
+}
+
+func waitLoopDone(t *testing.T, b *DynamicBatcher, msg string) {
+	t.Helper()
+	loopDone := make(chan struct{})
+	go func() {
+		b.loopWG.Wait()
+		close(loopDone)
+	}()
+	select {
+	case <-loopDone:
+	case <-time.After(time.Second):
+		t.Fatal(msg)
+	}
+}
+
+func TestDynamicBatcherQueueCloseIdleExitsPromptly(t *testing.T) {
+	q := NewBoundedQueue(8, nil)
+	b := NewDynamicBatcher(q, BatchConfig{MaxBatchSize: 4, BatchTimeout: 10 * time.Second},
+		func(ctx context.Context, batch []*Request) error {
+			for _, req := range batch {
+				req.CloseResponse()
+			}
+			return nil
+		}, nil)
+
+	b.Start(context.Background())
+	q.Close()
+
+	// runLoop must observe the closed Notify channel and exit without Stop().
+	waitLoopDone(t, b, "batcher loop did not exit promptly after empty queue Close")
+
+	// Stop afterward must remain safe and idempotent, and Start must remain a no-op.
+	b.Stop()
+	b.Stop()
+	b.Start(context.Background())
+}
+
+func TestDynamicBatcherQueueCloseWithPartialBatchDrainsAndExits(t *testing.T) {
+	metrics := telemetry.NewMetricsCollector()
+	q := NewBoundedQueue(16, metrics)
+
+	inHandler := make(chan struct{})
+	releaseHandler := make(chan struct{})
+	var handlerDone atomic.Bool
+	var ctxErr atomic.Value
+	var gotItems atomic.Int64
+
+	b := NewDynamicBatcher(q, BatchConfig{MaxBatchSize: 10, BatchTimeout: 10 * time.Second},
+		func(ctx context.Context, batch []*Request) error {
+			if err := ctx.Err(); err != nil {
+				ctxErr.Store(err)
+			}
+			gotItems.Add(int64(len(batch)))
+			close(inHandler)
+			<-releaseHandler
+			handlerDone.Store(true)
+			for _, req := range batch {
+				req.CloseResponse()
+			}
+			return nil
+		}, metrics)
+
+	b.Start(context.Background())
+
+	reqs := make([]*Request, 3)
+	for i := range reqs {
+		reqs[i] = &Request{ID: fmt.Sprintf("qc-partial-%d", i), ResponseChan: make(chan StreamChunk, 1)}
+		if err := q.Push(reqs[i]); err != nil {
+			t.Fatalf("push %d failed: %v", i, err)
+		}
+	}
+
+	// Wait deterministically until runLoop has popped all 3 items into the partial batch.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if q.Len() == 0 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if q.Len() != 0 {
+		t.Fatalf("expected runLoop to pull partial batch items, remaining len=%d", q.Len())
+	}
+
+	// Close queue without calling Stop() first; batcher must dispatch partial batch and exit.
+	q.Close()
+	waitLoopDone(t, b, "batcher loop did not exit on queue Close with partial batch")
+
+	select {
+	case <-inHandler:
+	case <-time.After(time.Second):
+		close(releaseHandler)
+		t.Fatal("partial batch was not dispatched after queue Close")
+	}
+
+	// Calling Stop() while drained handler is still running must wait until handler finishes.
+	stopDone := make(chan struct{})
+	go func() {
+		defer close(stopDone)
+		b.Stop()
+	}()
+	select {
+	case <-stopDone:
+		close(releaseHandler)
+		t.Fatal("Stop returned while drained batch handler was still running")
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	close(releaseHandler)
+	select {
+	case <-stopDone:
+	case <-time.After(time.Second):
+		t.Fatal("Stop did not return after drained batch handler finished")
+	}
+
+	if !handlerDone.Load() {
+		t.Fatal("expected drained batch handler to finish before Stop returned")
+	}
+	if err := ctxErr.Load(); err != nil {
+		t.Fatalf("partial batch ran with cancelled context: %v", err)
+	}
+	if got := gotItems.Load(); got != 3 {
+		t.Fatalf("expected 3 partial items dispatched, got %d", got)
+	}
+	for _, r := range reqs {
+		if _, ok := <-r.ResponseChan; ok {
+			t.Fatalf("expected ResponseChan closed for %s", r.ID)
+		}
+	}
+	if depth := metrics.Snapshot().QueueDepth; depth != 0 {
+		t.Fatalf("expected QueueDepth=0, got %d", depth)
+	}
+
+	// Repeated Stop must remain idempotent.
+	b.Stop()
+}
+
+func TestDynamicBatcherQueueCloseWithBufferedNotifyDrainsAll(t *testing.T) {
+	metrics := telemetry.NewMetricsCollector()
+	q := NewBoundedQueue(32, metrics)
+
+	blockFirst := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var firstOnce sync.Once
+	var mu sync.Mutex
+	var batchSizes []int
+	var ctxErr atomic.Value
+
+	b := NewDynamicBatcher(q, BatchConfig{MaxBatchSize: 4, BatchTimeout: 10 * time.Second},
+		func(ctx context.Context, batch []*Request) error {
+			if err := ctx.Err(); err != nil {
+				ctxErr.Store(err)
+			}
+			mu.Lock()
+			batchSizes = append(batchSizes, len(batch))
+			mu.Unlock()
+
+			isFirst := false
+			firstOnce.Do(func() {
+				isFirst = true
+				close(blockFirst)
+			})
+			if isFirst {
+				<-releaseFirst
+			}
+
+			for _, req := range batch {
+				req.CloseResponse()
+			}
+			return nil
+		}, metrics)
+
+	b.Start(context.Background())
+
+	const initialCount = 4
+	const extraCount = 7
+	reqs := make([]*Request, 0, initialCount+extraCount)
+	for i := 0; i < initialCount; i++ {
+		r := &Request{ID: fmt.Sprintf("init-%d", i), ResponseChan: make(chan StreamChunk, 1)}
+		reqs = append(reqs, r)
+		if err := q.Push(r); err != nil {
+			t.Fatalf("push init %d failed: %v", i, err)
+		}
+	}
+	<-blockFirst
+
+	// Enqueue extra items (leaving a buffered token in q.notifyCh) and close the queue.
+	for i := 0; i < extraCount; i++ {
+		r := &Request{ID: fmt.Sprintf("extra-%d", i), ResponseChan: make(chan StreamChunk, 1)}
+		reqs = append(reqs, r)
+		if err := q.Push(r); err != nil {
+			t.Fatalf("push extra %d failed: %v", i, err)
+		}
+	}
+	q.Close()
+
+	// runLoop must consume the buffered notify, drain all remaining items in bounded batches, and exit.
+	waitLoopDone(t, b, "batcher loop did not drain and exit after Close with buffered Notify")
+
+	close(releaseFirst)
+	b.Stop()
+	b.Stop()
+
+	if err := ctxErr.Load(); err != nil {
+		t.Fatalf("drained batch ran with cancelled context: %v", err)
+	}
+	for _, r := range reqs {
+		if _, ok := <-r.ResponseChan; ok {
+			t.Fatalf("expected ResponseChan closed for %s", r.ID)
+		}
+	}
+	if depth := metrics.Snapshot().QueueDepth; depth != 0 {
+		t.Fatalf("expected QueueDepth=0, got %d", depth)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	total := 0
+	for _, sz := range batchSizes {
+		if sz > 4 {
+			t.Fatalf("batch size %d exceeded MaxBatchSize 4", sz)
+		}
+		total += sz
+	}
+	if total != initialCount+extraCount {
+		t.Fatalf("expected %d total processed requests, got %d (batches=%v)", initialCount+extraCount, total, batchSizes)
 	}
 }
