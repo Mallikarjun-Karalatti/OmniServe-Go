@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"mime"
 	"net/http"
 	"strings"
 	"sync"
@@ -24,15 +26,18 @@ const (
 	maxUpstreamResponseBytes  = 16 << 20 // 16 MiB
 	maxUpstreamErrorBodyBytes = 4 << 10  // 4 KiB
 	maxUpstreamErrMsgBytes    = 512
+	maxSSEEventBytes          = 1 << 20 // 1 MiB per SSE line and accumulated event
 )
 
 var (
 	ErrNoAvailableWorkers        = errors.New("no healthy inference workers available in cluster")
 	ErrWorkerNotFound            = errors.New("worker not found")
 	ErrNilResponseChan           = errors.New("request response channel is nil")
-	ErrStreamingNotSupported     = errors.New("streaming upstream forwarding is not yet implemented")
 	ErrMalformedUpstreamResponse = errors.New("malformed upstream chat completion response")
 	ErrUpstreamResponseTooLarge  = errors.New("upstream response exceeded maximum allowed size")
+	ErrMalformedSSE              = errors.New("malformed upstream SSE event")
+	ErrIncompleteUpstreamSSE     = errors.New("upstream SSE stream ended before [DONE]")
+	ErrUnexpectedContentType     = errors.New("unexpected upstream content type")
 )
 
 // UpstreamError represents an HTTP error status returned by an inference worker.
@@ -667,9 +672,87 @@ func buildUpstreamMessages(req *scheduler.Request) []scheduler.ChatMessage {
 	return []scheduler.ChatMessage{{Role: "user", Content: content}}
 }
 
-// forwardRealInference performs a non-streaming OpenAI-compatible HTTP request to
-// the selected worker backend. It never falls back to mock inference and never
-// closes req.ResponseChan (ExecuteRequest owns terminal completion).
+type upstreamStreamEvent struct {
+	Error *struct {
+		Message string `json:"message"`
+	} `json:"error,omitempty"`
+	Choices []struct {
+		Delta struct {
+			Content string `json:"content"`
+		} `json:"delta"`
+	} `json:"choices"`
+}
+
+func (c *ClusterRegistry) readUpstreamError(resp *http.Response) *UpstreamError {
+	errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamErrorBodyBytes+1))
+	truncated := len(errBody) > maxUpstreamErrorBodyBytes
+	if truncated {
+		errBody = errBody[:maxUpstreamErrorBodyBytes]
+	}
+	msg := extractUpstreamErrorMessage(resp.StatusCode, errBody)
+	if truncated {
+		msg += " (error body truncated)"
+	}
+	return &UpstreamError{
+		StatusCode: resp.StatusCode,
+		Message:    msg,
+	}
+}
+
+func (c *ClusterRegistry) doUpstreamRequest(
+	ctx context.Context,
+	worker *WorkerNode,
+	req *scheduler.Request,
+	stream bool,
+	accept string,
+) (context.Context, context.CancelFunc, *http.Response, error) {
+	timeout := time.Duration(c.inferenceTimeout.Load())
+	if timeout <= 0 {
+		timeout = defaultInferenceTimeout
+	}
+	callCtx, cancelCall := context.WithTimeout(ctx, timeout)
+
+	payload := upstreamChatCompletionRequest{
+		Model:       req.Model,
+		Messages:    buildUpstreamMessages(req),
+		Stream:      stream,
+		MaxTokens:   req.MaxTokens,
+		Temperature: req.Temperature,
+	}
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		cancelCall()
+		return nil, nil, nil, fmt.Errorf("marshal upstream request: %w", err)
+	}
+
+	endpoint := strings.TrimRight(worker.URL, "/") + "/v1/chat/completions"
+	httpReq, err := http.NewRequestWithContext(callCtx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		cancelCall()
+		return nil, nil, nil, fmt.Errorf("build upstream request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", accept)
+
+	client := c.inferenceClient
+	if client == nil {
+		client = http.DefaultClient
+	}
+
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		cancelCall()
+		return nil, nil, nil, err
+	}
+	return callCtx, cancelCall, resp, nil
+}
+
+// forwardRealInference performs an OpenAI-compatible HTTP request (non-streaming
+// JSON or SSE streaming) to the selected worker backend. It never falls back to
+// mock inference and never closes req.ResponseChan (ExecuteRequest owns completion).
 func (c *ClusterRegistry) forwardRealInference(
 	ctx context.Context,
 	worker *WorkerNode,
@@ -686,52 +769,27 @@ func (c *ClusterRegistry) forwardRealInference(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if req.Stream {
-		return ErrStreamingNotSupported
-	}
 	if worker.IsSimulatedFailure() || !worker.Breaker.IsAvailable() {
 		return fmt.Errorf("worker %s circuit breaker open / unavailable", worker.WorkerID)
 	}
-
-	timeout := time.Duration(c.inferenceTimeout.Load())
-	if timeout <= 0 {
-		timeout = defaultInferenceTimeout
+	if req.Stream {
+		return c.forwardRealStream(ctx, worker, req, startTime, isKVHit)
 	}
-	callCtx, cancelCall := context.WithTimeout(ctx, timeout)
-	defer cancelCall()
+	return c.forwardRealNonStreaming(ctx, worker, req, startTime, isKVHit)
+}
 
-	payload := upstreamChatCompletionRequest{
-		Model:       req.Model,
-		Messages:    buildUpstreamMessages(req),
-		Stream:      false,
-		MaxTokens:   req.MaxTokens,
-		Temperature: req.Temperature,
-	}
-	bodyBytes, err := json.Marshal(payload)
+func (c *ClusterRegistry) forwardRealNonStreaming(
+	ctx context.Context,
+	worker *WorkerNode,
+	req *scheduler.Request,
+	startTime time.Time,
+	isKVHit bool,
+) error {
+	callCtx, cancelCall, resp, err := c.doUpstreamRequest(ctx, worker, req, false, "application/json")
 	if err != nil {
-		return fmt.Errorf("marshal upstream request: %w", err)
-	}
-
-	endpoint := strings.TrimRight(worker.URL, "/") + "/v1/chat/completions"
-	httpReq, err := http.NewRequestWithContext(callCtx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return fmt.Errorf("build upstream request: %w", err)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Accept", "application/json")
-
-	client := c.inferenceClient
-	if client == nil {
-		client = http.DefaultClient
-	}
-
-	resp, err := client.Do(httpReq)
-	if err != nil {
-		if resp != nil && resp.Body != nil {
-			_ = resp.Body.Close()
-		}
 		return err
 	}
+	defer cancelCall()
 	defer func() {
 		if resp.Body != nil {
 			_ = resp.Body.Close()
@@ -742,19 +800,7 @@ func (c *ClusterRegistry) forwardRealInference(
 	// preserve their upstream HTTP status and breaker classification without
 	// allocating up to maxUpstreamResponseBytes.
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamErrorBodyBytes+1))
-		truncated := len(errBody) > maxUpstreamErrorBodyBytes
-		if truncated {
-			errBody = errBody[:maxUpstreamErrorBodyBytes]
-		}
-		msg := extractUpstreamErrorMessage(resp.StatusCode, errBody)
-		if truncated {
-			msg += " (error body truncated)"
-		}
-		return &UpstreamError{
-			StatusCode: resp.StatusCode,
-			Message:    msg,
-		}
+		return c.readUpstreamError(resp)
 	}
 
 	respBody, err := readBoundedBody(resp.Body, maxUpstreamResponseBytes)
@@ -802,5 +848,228 @@ func (c *ClusterRegistry) forwardRealInference(
 		return nil
 	case <-callCtx.Done():
 		return callCtx.Err()
+	}
+}
+
+func trimSSELineEnding(s string) string {
+	s = strings.TrimSuffix(s, "\n")
+	s = strings.TrimSuffix(s, "\r")
+	return s
+}
+
+// readBoundedSSELine reads one LF- or CRLF-terminated line without exceeding
+// maxBytes (excluding line terminator). On EOF with remaining bytes it returns
+// (line, io.EOF); on EOF with no bytes it returns ("", io.EOF).
+func readBoundedSSELine(br *bufio.Reader, maxBytes int) (string, error) {
+	var buf []byte
+	for {
+		frag, err := br.ReadSlice('\n')
+		if len(frag) > 0 {
+			if len(buf)+len(frag) > maxBytes+2 {
+				return "", fmt.Errorf("%w: SSE line exceeded %d bytes", ErrUpstreamResponseTooLarge, maxBytes)
+			}
+			buf = append(buf, frag...)
+		}
+		if err == nil {
+			line := trimSSELineEnding(string(buf))
+			if len(line) > maxBytes {
+				return "", fmt.Errorf("%w: SSE line exceeded %d bytes", ErrUpstreamResponseTooLarge, maxBytes)
+			}
+			return line, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			line := trimSSELineEnding(string(buf))
+			if len(line) > maxBytes {
+				return "", fmt.Errorf("%w: SSE line exceeded %d bytes", ErrUpstreamResponseTooLarge, maxBytes)
+			}
+			return line, io.EOF
+		}
+		return "", err
+	}
+}
+
+func (c *ClusterRegistry) forwardRealStream(
+	ctx context.Context,
+	worker *WorkerNode,
+	req *scheduler.Request,
+	startTime time.Time,
+	isKVHit bool,
+) error {
+	callCtx, cancelCall, resp, err := c.doUpstreamRequest(ctx, worker, req, true, "text/event-stream")
+	if err != nil {
+		return err
+	}
+	defer cancelCall()
+	defer func() {
+		if resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+	}()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return c.readUpstreamError(resp)
+	}
+
+	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if err != nil || mediaType != "text/event-stream" {
+		return fmt.Errorf("%w: got %q, want text/event-stream", ErrUnexpectedContentType, resp.Header.Get("Content-Type"))
+	}
+
+	if resp.Body == nil {
+		return ErrIncompleteUpstreamSSE
+	}
+
+	br := bufio.NewReader(resp.Body)
+	var (
+		dataLines    []string
+		eventBytes   int
+		eventType    string
+		tokenCount   int
+		ttftRecorded bool
+		ttftDuration time.Duration
+	)
+
+	dispatchEvent := func(evType string, payload string) (bool, error) {
+		if payload == "[DONE]" {
+			if !ttftRecorded {
+				ttftDuration = time.Since(startTime)
+				ttftRecorded = true
+				if c.metrics != nil {
+					c.metrics.RecordTTFT(ttftDuration)
+				}
+			}
+			finalChunk := scheduler.StreamChunk{
+				ID:          req.ID,
+				Content:     "",
+				IsLast:      true,
+				TokenIndex:  tokenCount + 1,
+				WorkerID:    worker.WorkerID,
+				TTFT:        ttftDuration,
+				KVCacheHit:  isKVHit,
+				TotalTokens: tokenCount,
+			}
+			select {
+			case req.ResponseChan <- finalChunk:
+				return true, nil
+			case <-callCtx.Done():
+				return false, callCtx.Err()
+			}
+		}
+
+		if evType == "error" {
+			return false, fmt.Errorf("upstream SSE error: %s", extractUpstreamErrorMessage(http.StatusBadGateway, []byte(payload)))
+		}
+
+		var evt upstreamStreamEvent
+		if err := json.Unmarshal([]byte(payload), &evt); err != nil {
+			return false, fmt.Errorf("%w: %v", ErrMalformedSSE, err)
+		}
+		if evt.Error != nil {
+			msg := strings.TrimSpace(evt.Error.Message)
+			if msg == "" {
+				msg = "upstream stream error"
+			}
+			return false, fmt.Errorf("upstream SSE error: %s", msg)
+		}
+
+		for _, ch := range evt.Choices {
+			if ch.Delta.Content == "" {
+				continue
+			}
+			if !ttftRecorded {
+				ttftDuration = time.Since(startTime)
+				ttftRecorded = true
+				if c.metrics != nil {
+					c.metrics.RecordTTFT(ttftDuration)
+				}
+			}
+			tokenCount++
+			chunk := scheduler.StreamChunk{
+				ID:          req.ID,
+				Content:     ch.Delta.Content,
+				IsLast:      false,
+				TokenIndex:  tokenCount,
+				WorkerID:    worker.WorkerID,
+				TTFT:        ttftDuration,
+				KVCacheHit:  isKVHit,
+				TotalTokens: tokenCount,
+			}
+			select {
+			case req.ResponseChan <- chunk:
+				if c.metrics != nil {
+					c.metrics.AddTokens(1)
+				}
+			case <-callCtx.Done():
+				return false, callCtx.Err()
+			}
+		}
+		return false, nil
+	}
+
+	for {
+		if err := callCtx.Err(); err != nil {
+			return err
+		}
+
+		line, readErr := readBoundedSSELine(br, maxSSEEventBytes)
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				// Per the SSE spec, events are dispatched only on an actual blank-line
+				// delimiter; EOF with pending data (including [DONE]) is incomplete.
+				return ErrIncompleteUpstreamSSE
+			}
+			return fmt.Errorf("read upstream SSE stream: %w", readErr)
+		}
+
+		if line == "" {
+			if len(dataLines) > 0 {
+				payload := strings.Join(dataLines, "\n")
+				currType := eventType
+				dataLines = dataLines[:0]
+				eventBytes = 0
+				eventType = ""
+
+				done, err := dispatchEvent(currType, payload)
+				if err != nil {
+					return err
+				}
+				if done {
+					return nil
+				}
+			} else {
+				eventType = ""
+				eventBytes = 0
+			}
+			continue
+		}
+
+		if !strings.HasPrefix(line, ":") {
+			field, value, hasColon := strings.Cut(line, ":")
+			if !hasColon {
+				field = line
+				value = ""
+			}
+			if strings.HasPrefix(value, " ") {
+				value = value[1:]
+			}
+
+			switch field {
+			case "data":
+				added := len(value)
+				if len(dataLines) > 0 {
+					added++ // '\n' separator between multi-line data fields
+				}
+				if eventBytes+added > maxSSEEventBytes {
+					return fmt.Errorf("%w: SSE event exceeded %d bytes", ErrUpstreamResponseTooLarge, maxSSEEventBytes)
+				}
+				eventBytes += added
+				dataLines = append(dataLines, value)
+			case "event":
+				eventType = value
+			}
+		}
 	}
 }
