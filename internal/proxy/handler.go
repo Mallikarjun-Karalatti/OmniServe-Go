@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -137,6 +138,7 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 
 	reqID := generateRequestID()
 	reqCtx, cancel := context.WithCancel(r.Context())
+	defer cancel()
 
 	req := &scheduler.Request{
 		ID:              reqID,
@@ -154,45 +156,90 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 		RoutingStrategy: routingStrategy,
 	}
 
-	// Track active request count
+	// Track active request count; once enqueued, ExecuteRequest owns decrementing it.
 	p.metrics.IncActiveRequests()
 
-	// Push to bounded queue with backpressure (429 on overflow)
+	// Push to bounded queue with backpressure (429 on full, 503 on closed/other failure).
 	if err := p.queue.Push(req); err != nil {
 		p.metrics.DecActiveRequests(false)
-		cancel()
 
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusTooManyRequests)
+		switch {
+		case errors.Is(err, scheduler.ErrQueueFull):
+			w.WriteHeader(http.StatusTooManyRequests)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]string{
+					"message": "Gateway queue capacity reached (429 Too Many Requests). Backpressure active.",
+					"type":    "rate_limit_error",
+					"code":    "queue_capacity_exceeded",
+				},
+			})
+		case errors.Is(err, scheduler.ErrQueueClosed):
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]string{
+					"message": "Gateway is shutting down and not accepting new requests.",
+					"type":    "server_error",
+					"code":    "queue_closed",
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]string{
+					"message": "Failed to enqueue inference request.",
+					"type":    "server_error",
+					"code":    "enqueue_failed",
+				},
+			})
+		}
+		return
+	}
+
+	// SSE Streaming response. Never write a second HTTP response after streaming returns;
+	// StreamSSEResponse handles pre-header errors and emits SSE error events after headers.
+	if reqPayload.Stream {
+		_ = StreamSSEResponse(w, r, req, reqPayload.Model)
+		return
+	}
+
+	// Non-streaming response: accumulate all tokens while respecting client cancellation.
+	var sb strings.Builder
+	var lastChunk scheduler.StreamChunk
+	sawLast := false
+readLoop:
+	for !sawLast {
+		select {
+		case <-r.Context().Done():
+			return
+		case chunk, ok := <-req.ResponseChan:
+			if !ok {
+				break readLoop
+			}
+			if chunk.Err != nil {
+				http.Error(w, chunk.Err.Error(), http.StatusInternalServerError)
+				return
+			}
+			// Preserve final chunk content before stopping on IsLast.
+			sb.WriteString(chunk.Content)
+			lastChunk = chunk
+			if chunk.IsLast {
+				sawLast = true
+			}
+		}
+	}
+
+	if !sawLast {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadGateway)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"error": map[string]string{
-				"message": "Gateway queue capacity reached (429 Too Many Requests). Backpressure active.",
-				"type":    "rate_limit_error",
-				"code":    "queue_capacity_exceeded",
+				"message": "Upstream stream closed before completion.",
+				"type":    "server_error",
+				"code":    "incomplete_stream",
 			},
 		})
 		return
-	}
-
-	// SSE Streaming response
-	if reqPayload.Stream {
-		if err := StreamSSEResponse(w, r, req, reqPayload.Model); err != nil {
-			// Streaming ended or client disconnected
-			return
-		}
-		return
-	}
-
-	// Non-streaming response: accumulate all tokens
-	var sb strings.Builder
-	var lastChunk scheduler.StreamChunk
-	for chunk := range req.ResponseChan {
-		if chunk.Err != nil {
-			http.Error(w, chunk.Err.Error(), http.StatusInternalServerError)
-			return
-		}
-		sb.WriteString(chunk.Content)
-		lastChunk = chunk
 	}
 
 	fullResponse := ChatCompletionResponse{
