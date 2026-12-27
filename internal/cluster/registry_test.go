@@ -3,8 +3,12 @@ package cluster
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -585,4 +589,348 @@ func TestExecuteRequestBackendFailureUpdatesBreaker(t *testing.T) {
 	if snap := metrics.Snapshot(); snap.ActiveRequests != 0 || snap.SuccessfulRequests != 0 {
 		t.Fatalf("expected global active=0 ok=0, got active=%d ok=%d", snap.ActiveRequests, snap.SuccessfulRequests)
 	}
+}
+
+func healthSnapshot(c *ClusterRegistry) healthState {
+	c.healthMu.Lock()
+	defer c.healthMu.Unlock()
+	return c.healthState
+}
+
+func waitForGoroutinesAtMost(t *testing.T, max int) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if runtime.NumGoroutine() <= max {
+			return
+		}
+		runtime.Gosched()
+	}
+	t.Fatalf("goroutine count stayed above %d: got %d", max, runtime.NumGoroutine())
+}
+
+func TestClusterHealthChecksStopBeforeStartIsTerminal(t *testing.T) {
+	var pinged atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pinged.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	reg := NewClusterRegistry(router.NewHashRing(16), telemetry.NewMetricsCollector())
+	reg.healthInterval = 10 * time.Millisecond
+	reg.RegisterWorker(NewWorkerNode("Worker-1", srv.URL, 16, false))
+
+	baseline := runtime.NumGoroutine()
+	reg.Stop()
+	// Repeated Stop before Start must be a no-op and healthDone must be closed.
+	reg.Stop()
+
+	if got := healthSnapshot(reg); got != healthStopped {
+		t.Fatalf("expected healthStopped after Stop, got %d", got)
+	}
+	select {
+	case _, ok := <-reg.healthDone:
+		if ok {
+			t.Fatal("expected healthDone to be closed")
+		}
+	default:
+		t.Fatal("expected healthDone to be closed immediately")
+	}
+
+	// Start after Stop must be a terminal no-op.
+	reg.StartHealthChecks(context.Background())
+	if got := healthSnapshot(reg); got != healthStopped {
+		t.Fatalf("expected healthStopped after Start-after-Stop, got %d", got)
+	}
+	if pinged.Load() {
+		t.Fatal("expected no health-check ping after terminal Stop")
+	}
+	waitForGoroutinesAtMost(t, baseline)
+}
+
+func TestClusterHealthChecksRepeatedStartStartsOneGoroutine(t *testing.T) {
+	reg := NewClusterRegistry(router.NewHashRing(16), telemetry.NewMetricsCollector())
+	reg.healthInterval = time.Hour
+
+	runtime.Gosched()
+	baseline := runtime.NumGoroutine()
+
+	for i := 0; i < 5; i++ {
+		reg.StartHealthChecks(context.Background())
+	}
+
+	if got := healthSnapshot(reg); got != healthRunning {
+		t.Fatalf("expected healthRunning, got %d", got)
+	}
+	if got := runtime.NumGoroutine(); got > baseline+1 {
+		t.Fatalf("expected at most 1 health-check goroutine, baseline=%d got=%d", baseline, got)
+	}
+
+	reg.Stop()
+	if got := healthSnapshot(reg); got != healthStopped {
+		t.Fatalf("expected healthStopped, got %d", got)
+	}
+	waitForGoroutinesAtMost(t, baseline)
+}
+
+type blockingRoundTripper struct {
+	started    chan struct{}
+	cancelled  chan struct{}
+	release    chan struct{}
+	startOnce  sync.Once
+	cancelOnce sync.Once
+}
+
+func (rt *blockingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	rt.startOnce.Do(func() { close(rt.started) })
+	// Wait for Stop() to cancel the ping context, then stay blocked until release
+	// so the test proves every concurrent Stop caller waits for the in-flight ping.
+	<-req.Context().Done()
+	rt.cancelOnce.Do(func() { close(rt.cancelled) })
+	<-rt.release
+	return nil, req.Context().Err()
+}
+
+func TestClusterHealthChecksRepeatedAndConcurrentStop(t *testing.T) {
+	rt := &blockingRoundTripper{
+		started:   make(chan struct{}),
+		cancelled: make(chan struct{}),
+		release:   make(chan struct{}),
+	}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(rt.release) }) }
+	defer release()
+
+	reg := NewClusterRegistry(router.NewHashRing(16), telemetry.NewMetricsCollector())
+	reg.healthInterval = 10 * time.Millisecond
+	reg.httpClient = &http.Client{Transport: rt, Timeout: 5 * time.Second}
+	reg.RegisterWorker(NewWorkerNode("Worker-1", "http://example.invalid", 16, false))
+
+	reg.StartHealthChecks(context.Background())
+	select {
+	case <-rt.started:
+	case <-time.After(time.Second):
+		release()
+		reg.Stop()
+		t.Fatal("health-check ping never started")
+	}
+
+	const callers = 6
+	var stopReturned atomic.Int64
+	allDone := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(callers)
+	for i := 0; i < callers; i++ {
+		go func() {
+			defer wg.Done()
+			reg.Stop()
+			stopReturned.Add(1)
+		}()
+	}
+	go func() {
+		wg.Wait()
+		close(allDone)
+	}()
+
+	// Wait deterministically until a Stop caller has entered healthStopping and
+	// the ping context has been cancelled while RoundTrip is still blocked.
+	deadline := time.Now().Add(time.Second)
+	enteredStopping := false
+	for time.Now().Before(deadline) {
+		if healthSnapshot(reg) == healthStopping {
+			enteredStopping = true
+			break
+		}
+		runtime.Gosched()
+	}
+	if !enteredStopping {
+		release()
+		<-allDone
+		t.Fatal("no Stop caller entered healthStopping")
+	}
+
+	select {
+	case <-rt.cancelled:
+	case <-time.After(time.Second):
+		release()
+		<-allDone
+		t.Fatal("Stop did not cancel the in-flight ping context")
+	}
+
+	if got := stopReturned.Load(); got != 0 {
+		release()
+		<-allDone
+		t.Fatalf("expected 0 Stop callers to return while ping is blocked, got %d", got)
+	}
+	select {
+	case <-reg.healthDone:
+		release()
+		<-allDone
+		t.Fatal("expected healthDone to remain open while ping is blocked")
+	default:
+	}
+
+	// Unblock RoundTrip and confirm every concurrent Stop caller finishes cleanly.
+	release()
+
+	select {
+	case <-allDone:
+	case <-time.After(time.Second):
+		t.Fatal("concurrent Stop callers did not complete promptly after ping release")
+	}
+
+	if got := stopReturned.Load(); got != callers {
+		t.Fatalf("expected %d Stop callers to return, got %d", callers, got)
+	}
+	if got := healthSnapshot(reg); got != healthStopped {
+		t.Fatalf("expected healthStopped, got %d", got)
+	}
+
+	// Repeated Stop and Start after completion must be no-ops.
+	reg.Stop()
+	reg.StartHealthChecks(context.Background())
+	if got := healthSnapshot(reg); got != healthStopped {
+		t.Fatalf("expected healthStopped to remain terminal, got %d", got)
+	}
+}
+
+func TestClusterHealthChecksConcurrentStartStopRace(t *testing.T) {
+	for i := 0; i < 100; i++ {
+		reg := NewClusterRegistry(router.NewHashRing(16), telemetry.NewMetricsCollector())
+		reg.healthInterval = time.Hour
+
+		var wg sync.WaitGroup
+		for g := 0; g < 4; g++ {
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				reg.StartHealthChecks(context.Background())
+			}()
+			go func() {
+				defer wg.Done()
+				reg.Stop()
+			}()
+		}
+		wg.Wait()
+
+		if got := healthSnapshot(reg); got != healthStopped {
+			t.Fatalf("round %d: expected terminal healthStopped state, got %d", i, got)
+		}
+		select {
+		case _, ok := <-reg.healthDone:
+			if ok {
+				t.Fatalf("round %d: expected healthDone closed", i)
+			}
+		default:
+			t.Fatalf("round %d: expected healthDone closed immediately", i)
+		}
+
+		// Subsequent Start must remain a terminal no-op.
+		reg.StartHealthChecks(context.Background())
+		if got := healthSnapshot(reg); got != healthStopped {
+			t.Fatalf("round %d: Start after Stop changed state to %d", i, got)
+		}
+	}
+}
+
+func TestClusterHealthChecksStopCancelsInFlightPing(t *testing.T) {
+	pingStarted := make(chan struct{})
+	pingCancelled := make(chan struct{})
+	var worker2Pinged atomic.Bool
+	var startOnce sync.Once
+	var cancelOnce sync.Once
+
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		startOnce.Do(func() { close(pingStarted) })
+		<-r.Context().Done()
+		cancelOnce.Do(func() { close(pingCancelled) })
+	}))
+	defer srv1.Close()
+
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		worker2Pinged.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv2.Close()
+
+	reg := NewClusterRegistry(router.NewHashRing(16), telemetry.NewMetricsCollector())
+	reg.healthInterval = 10 * time.Millisecond
+	reg.httpClient = &http.Client{Timeout: 5 * time.Second}
+	reg.RegisterWorker(NewWorkerNode("Worker-1", srv1.URL, 16, false))
+	reg.RegisterWorker(NewWorkerNode("Worker-2", srv2.URL, 16, false))
+
+	baseline := runtime.NumGoroutine()
+	reg.StartHealthChecks(context.Background())
+
+	select {
+	case <-pingStarted:
+	case <-time.After(time.Second):
+		reg.Stop()
+		t.Fatal("first health-check ping never started")
+	}
+
+	stopDone := make(chan struct{})
+	start := time.Now()
+	go func() {
+		defer close(stopDone)
+		reg.Stop()
+	}()
+
+	select {
+	case <-stopDone:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Stop did not cancel in-flight health-check ping promptly")
+	}
+
+	if elapsed := time.Since(start); elapsed >= 500*time.Millisecond {
+		t.Fatalf("Stop waited too long cancelling in-flight ping: %v", elapsed)
+	}
+	select {
+	case <-pingCancelled:
+	case <-time.After(time.Second):
+		t.Fatal("server did not observe ping request cancellation")
+	}
+	if worker2Pinged.Load() {
+		t.Fatal("expected pingAllWorkers not to ping subsequent workers after cancellation")
+	}
+	if got := healthSnapshot(reg); got != healthStopped {
+		t.Fatalf("expected healthStopped, got %d", got)
+	}
+	waitForGoroutinesAtMost(t, baseline+1)
+}
+
+func TestClusterHealthChecksParentContextCancel(t *testing.T) {
+	reg := NewClusterRegistry(router.NewHashRing(16), telemetry.NewMetricsCollector())
+	reg.healthInterval = time.Hour
+
+	runtime.Gosched()
+	baseline := runtime.NumGoroutine()
+
+	parentCtx, cancel := context.WithCancel(context.Background())
+	reg.StartHealthChecks(parentCtx)
+	cancel()
+
+	// Goroutine must exit on parent cancellation without hanging.
+	waitForGoroutinesAtMost(t, baseline)
+
+	// Start after parent cancellation must remain a no-op (state is not idle).
+	reg.StartHealthChecks(context.Background())
+	waitForGoroutinesAtMost(t, baseline)
+
+	// Stop transitions cleanly to healthStopped and closes healthDone once.
+	reg.Stop()
+	if got := healthSnapshot(reg); got != healthStopped {
+		t.Fatalf("expected healthStopped after Stop, got %d", got)
+	}
+	select {
+	case _, ok := <-reg.healthDone:
+		if ok {
+			t.Fatal("expected healthDone closed")
+		}
+	default:
+		t.Fatal("expected healthDone closed immediately")
+	}
+	// Calling Stop again must remain safe.
+	reg.Stop()
 }
