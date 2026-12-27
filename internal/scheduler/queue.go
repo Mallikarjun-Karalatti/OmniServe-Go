@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"container/heap"
+	"container/list"
 	"context"
 	"errors"
 	"sync"
@@ -95,10 +96,16 @@ func (h *priorityHeap) Pop() any {
 	return item
 }
 
+// queueWaiter represents a single goroutine blocked in Pop waiting for an item or close.
+type queueWaiter struct {
+	ch       chan struct{}
+	signaled bool // guarded by BoundedQueue.mu
+}
+
 // BoundedQueue is a thread-safe, priority-ordered, bounded task queue.
 type BoundedQueue struct {
 	mu       sync.Mutex
-	cond     *sync.Cond
+	waiters  list.List // FIFO queue of *queueWaiter, guarded by mu
 	notifyCh chan struct{}
 	pq       priorityHeap
 	capacity int
@@ -114,7 +121,6 @@ func NewBoundedQueue(capacity int, metrics *telemetry.MetricsCollector) *Bounded
 		notifyCh: make(chan struct{}, 1),
 		metrics:  metrics,
 	}
-	bq.cond = sync.NewCond(&bq.mu)
 	heap.Init(&bq.pq)
 	return bq
 }
@@ -146,7 +152,7 @@ func (q *BoundedQueue) Push(req *Request) error {
 		q.metrics.IncQueueDepth()
 	}
 
-	q.cond.Signal()
+	q.signalOneLocked()
 
 	select {
 	case q.notifyCh <- struct{}{}:
@@ -161,44 +167,50 @@ func (q *BoundedQueue) Notify() <-chan struct{} {
 }
 
 // Pop extracts the highest priority request. If queue is empty, it blocks until an item arrives,
-// the context expires, or the queue is closed.
+// the context expires, or the queue is closed. It spawns no background goroutines.
 func (q *BoundedQueue) Pop(ctx context.Context) (*Request, error) {
-	// Channel-based notification to support context cancellation while waiting
-	notify := make(chan struct{}, 1)
-
-	go func() {
+	for {
 		q.mu.Lock()
-		for q.pq.Len() == 0 && !q.closed && ctx.Err() == nil {
-			q.cond.Wait()
+		if err := ctx.Err(); err != nil {
+			if q.pq.Len() > 0 {
+				q.signalOneLocked()
+			}
+			q.mu.Unlock()
+			return nil, err
 		}
-		q.mu.Unlock()
-		select {
-		case notify <- struct{}{}:
-		default:
+
+		if q.pq.Len() > 0 {
+			item := heap.Pop(&q.pq).(*Request)
+			if q.metrics != nil {
+				q.metrics.DecQueueDepth()
+			}
+			q.mu.Unlock()
+			return item, nil
 		}
-	}()
 
-	select {
-	case <-ctx.Done():
-		// Context expired while waiting
-		return nil, ctx.Err()
-	case <-notify:
-		q.mu.Lock()
-		defer q.mu.Unlock()
-
-		if q.closed && q.pq.Len() == 0 {
+		if q.closed {
+			q.mu.Unlock()
 			return nil, ErrQueueClosed
 		}
 
-		if q.pq.Len() == 0 {
+		w := &queueWaiter{ch: make(chan struct{})}
+		elem := q.waiters.PushBack(w)
+		q.mu.Unlock()
+
+		select {
+		case <-w.ch:
+			// Woken by Push or Close; re-check queue state under lock.
+		case <-ctx.Done():
+			q.mu.Lock()
+			if !w.signaled {
+				q.waiters.Remove(elem)
+			} else if q.pq.Len() > 0 {
+				// A Push handed us a wake-up as ctx expired; pass it to the next waiter.
+				q.signalOneLocked()
+			}
+			q.mu.Unlock()
 			return nil, ctx.Err()
 		}
-
-		item := heap.Pop(&q.pq).(*Request)
-		if q.metrics != nil {
-			q.metrics.DecQueueDepth()
-		}
-		return item, nil
 	}
 }
 
@@ -235,5 +247,27 @@ func (q *BoundedQueue) Close() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.closed = true
-	q.cond.Broadcast()
+	q.broadcastLocked()
+}
+
+// signalOneLocked wakes the oldest waiting Pop caller, if any. Must be called with q.mu held.
+func (q *BoundedQueue) signalOneLocked() {
+	elem := q.waiters.Front()
+	if elem == nil {
+		return
+	}
+	w := q.waiters.Remove(elem).(*queueWaiter)
+	w.signaled = true
+	close(w.ch)
+}
+
+// broadcastLocked wakes all waiting Pop callers. Must be called with q.mu held.
+func (q *BoundedQueue) broadcastLocked() {
+	for elem := q.waiters.Front(); elem != nil; {
+		next := elem.Next()
+		w := q.waiters.Remove(elem).(*queueWaiter)
+		w.signaled = true
+		close(w.ch)
+		elem = next
+	}
 }
