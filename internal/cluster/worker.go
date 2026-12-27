@@ -183,17 +183,55 @@ func (w *WorkerNode) IncActive() {
 	atomic.AddInt64(&w.TotalRequests, 1)
 }
 
+// ExecutionOutcome classifies how a worker request ended for active-slot,
+// latency, and circuit-breaker accounting.
+type ExecutionOutcome int
+
+const (
+	OutcomeSuccess ExecutionOutcome = iota
+	OutcomeFailure
+	OutcomeCancelled
+)
+
 // DecActive decrements active requests and updates metrics.
 func (w *WorkerNode) DecActive(latencyMs float64, success bool) {
-	atomic.AddInt64(&w.ActiveRequests, -1)
 	if success {
+		w.DecActiveWithOutcome(latencyMs, OutcomeSuccess)
+		return
+	}
+	w.DecActiveWithOutcome(0, OutcomeFailure)
+}
+
+// DecActiveWithOutcome decrements active requests (never below zero) and updates
+// latency and circuit-breaker state according to outcome. Cancellation and unknown
+// outcomes release the active slot without modifying breaker state or latency.
+func (w *WorkerNode) DecActiveWithOutcome(latencyMs float64, outcome ExecutionOutcome) {
+	w.decrementActiveFloorZero()
+	switch outcome {
+	case OutcomeSuccess:
 		w.Breaker.RecordSuccess()
 		w.mu.Lock()
 		w.latencySum += latencyMs
 		w.latencyCount++
 		w.mu.Unlock()
-	} else {
+	case OutcomeFailure:
 		w.Breaker.RecordFailure()
+	case OutcomeCancelled:
+		// Release active slot only; cancellation is not a worker failure.
+	default:
+		// Unknown outcome: release active slot only without affecting breaker or latency.
+	}
+}
+
+func (w *WorkerNode) decrementActiveFloorZero() {
+	for {
+		curr := atomic.LoadInt64(&w.ActiveRequests)
+		if curr <= 0 {
+			return
+		}
+		if atomic.CompareAndSwapInt64(&w.ActiveRequests, curr, curr-1) {
+			return
+		}
 	}
 }
 

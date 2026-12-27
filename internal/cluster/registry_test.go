@@ -439,3 +439,150 @@ func TestExecuteRequestBatchContextCancellation(t *testing.T) {
 		t.Fatalf("expected active=0 ok=0, got active=%d ok=%d", snap.ActiveRequests, snap.SuccessfulRequests)
 	}
 }
+
+func TestExecuteRequestRepeatedCancellationsDoNotTripBreaker(t *testing.T) {
+	reg, worker, metrics := newTestRegistry(true)
+
+	for i := 0; i < 10; i++ {
+		reqCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		req := &scheduler.Request{
+			ID:           "repeated-cancel",
+			ResponseChan: make(chan scheduler.StreamChunk, 1),
+			Context:      reqCtx,
+			MaxTokens:    2,
+		}
+		metrics.IncActiveRequests()
+		reg.ExecuteRequest(context.Background(), req)
+		if _, ok := <-req.ResponseChan; ok {
+			t.Fatalf("cancel %d: expected closed ResponseChan", i)
+		}
+	}
+
+	for i := 0; i < 10; i++ {
+		reqCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		req := &scheduler.Request{
+			ID:           "repeated-deadline",
+			ResponseChan: make(chan scheduler.StreamChunk, 1),
+			Context:      reqCtx,
+			MaxTokens:    2,
+		}
+		metrics.IncActiveRequests()
+		reg.ExecuteRequest(context.Background(), req)
+		cancel()
+		if _, ok := <-req.ResponseChan; ok {
+			t.Fatalf("deadline %d: expected closed ResponseChan", i)
+		}
+	}
+
+	state, failCount, _, _ := breakerSnapshot(worker.Breaker)
+	if state != StateHealthy || failCount != 0 {
+		t.Fatalf("expected breaker untouched after cancellations, got state=%s failCount=%d", state, failCount)
+	}
+	if ws := worker.Snapshot(); ws.ActiveRequests != 0 || ws.CircuitTripped || ws.AverageLatencyMs != 0 {
+		t.Fatalf("unexpected worker snapshot after cancellations: %+v", ws)
+	}
+	if snap := metrics.Snapshot(); snap.ActiveRequests != 0 || snap.SuccessfulRequests != 0 {
+		t.Fatalf("expected active=0 ok=0, got active=%d ok=%d", snap.ActiveRequests, snap.SuccessfulRequests)
+	}
+}
+
+func TestExecuteRequestCancellationsPreserveFailureCount(t *testing.T) {
+	reg, worker, metrics := newTestRegistry(true)
+
+	runCancel := func() {
+		reqCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		req := &scheduler.Request{
+			ID:           "interleaved-cancel",
+			ResponseChan: make(chan scheduler.StreamChunk, 1),
+			Context:      reqCtx,
+			MaxTokens:    2,
+		}
+		metrics.IncActiveRequests()
+		reg.ExecuteRequest(context.Background(), req)
+		<-req.ResponseChan
+	}
+
+	// 1 backend failure -> Healthy (failCount=1)
+	worker.IncActive()
+	worker.DecActiveWithOutcome(0, OutcomeFailure)
+	for i := 0; i < 6; i++ {
+		runCancel()
+	}
+	state, failCount, _, _ := breakerSnapshot(worker.Breaker)
+	if state != StateHealthy || failCount != 1 {
+		t.Fatalf("expected Healthy failCount=1 after cancellations, got state=%s failCount=%d", state, failCount)
+	}
+
+	// 2nd backend failure -> Degraded (failCount=2)
+	worker.IncActive()
+	worker.DecActiveWithOutcome(0, OutcomeFailure)
+	if got := worker.Breaker.State(); got != StateDegraded {
+		t.Fatalf("expected StateDegraded on 2nd real failure, got %s", got)
+	}
+
+	// 2 more failures (failCount=4), interleave cancellations, then 5th failure trips breaker.
+	worker.IncActive()
+	worker.DecActiveWithOutcome(0, OutcomeFailure)
+	worker.IncActive()
+	worker.DecActiveWithOutcome(0, OutcomeFailure)
+	for i := 0; i < 6; i++ {
+		runCancel()
+	}
+	state, failCount, _, _ = breakerSnapshot(worker.Breaker)
+	if state != StateDegraded || failCount != 4 {
+		t.Fatalf("expected Degraded failCount=4 after cancellations, got state=%s failCount=%d", state, failCount)
+	}
+
+	worker.IncActive()
+	worker.DecActiveWithOutcome(0, OutcomeFailure)
+	if got := worker.Breaker.State(); got != StateDead {
+		t.Fatalf("expected StateDead on 5th real failure, got %s", got)
+	}
+	if ws := worker.Snapshot(); ws.ActiveRequests != 0 || !ws.CircuitTripped {
+		t.Fatalf("expected active=0 tripped=true, got %+v", ws)
+	}
+	if snap := metrics.Snapshot(); snap.ActiveRequests != 0 {
+		t.Fatalf("expected global ActiveRequests=0, got %d", snap.ActiveRequests)
+	}
+}
+
+func TestExecuteRequestBackendFailureUpdatesBreaker(t *testing.T) {
+	reg, worker, metrics := newTestRegistry(true)
+
+	// Mark simulatedFailure directly so the worker stays selectable (breaker still
+	// Healthy) and ExecuteRequest actually enters simulateMockInference and its
+	// deferred OutcomeFailure branch.
+	worker.mu.Lock()
+	worker.simulatedFailure = true
+	worker.mu.Unlock()
+
+	req := &scheduler.Request{
+		ID:           "backend-failure",
+		ResponseChan: make(chan scheduler.StreamChunk, 1),
+		Context:      context.Background(),
+		MaxTokens:    2,
+	}
+	metrics.IncActiveRequests()
+	reg.ExecuteRequest(context.Background(), req)
+
+	chunk, ok := <-req.ResponseChan
+	if !ok || !chunk.IsLast || chunk.Err == nil || !strings.Contains(chunk.Err.Error(), "unavailable") {
+		t.Fatalf("expected terminal unavailable error chunk, got ok=%v chunk=%+v", ok, chunk)
+	}
+	if _, ok := <-req.ResponseChan; ok {
+		t.Fatal("expected ResponseChan to be closed")
+	}
+
+	state, failCount, _, _ := breakerSnapshot(worker.Breaker)
+	if state != StateHealthy || failCount != 1 {
+		t.Fatalf("expected Healthy with failCount=1, got state=%s failCount=%d", state, failCount)
+	}
+	if ws := worker.Snapshot(); ws.ActiveRequests != 0 || ws.TotalRequests != 1 || ws.AverageLatencyMs != 0 {
+		t.Fatalf("expected worker active=0 total=1 latency=0, got %+v", ws)
+	}
+	if snap := metrics.Snapshot(); snap.ActiveRequests != 0 || snap.SuccessfulRequests != 0 {
+		t.Fatalf("expected global active=0 ok=0, got active=%d ok=%d", snap.ActiveRequests, snap.SuccessfulRequests)
+	}
+}
