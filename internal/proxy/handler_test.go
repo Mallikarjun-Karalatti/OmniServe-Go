@@ -715,3 +715,220 @@ func TestProxyEndToEndRealWorkerSSEIncompleteNoDone(t *testing.T) {
 		t.Fatalf("unexpected worker snapshot: %+v", worker.Snapshot())
 	}
 }
+
+func TestHandleChatCompletionsPreEnqueueCancelledAndExpired(t *testing.T) {
+	h, q, metrics := newTestProxy(4)
+
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rr1 := httptest.NewRecorder()
+	h.HandleChatCompletions(rr1, makeChatRequest(t, cancelledCtx, false))
+	if q.Len() != 0 || metrics.Snapshot().ActiveRequests != 0 {
+		t.Fatalf("expected cancelled request not enqueued and active=0, got len=%d active=%d",
+			q.Len(), metrics.Snapshot().ActiveRequests)
+	}
+
+	expiredCtx, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelExpired()
+	rr2 := httptest.NewRecorder()
+	h.HandleChatCompletions(rr2, makeChatRequest(t, expiredCtx, false))
+	if q.Len() != 0 || metrics.Snapshot().ActiveRequests != 0 {
+		t.Fatalf("expected expired request not enqueued and active=0, got len=%d active=%d",
+			q.Len(), metrics.Snapshot().ActiveRequests)
+	}
+}
+
+func TestHandleChatCompletionsSetRequestTimeoutIgnoresNonPositive(t *testing.T) {
+	h, _, _ := newTestProxy(4)
+	if got := time.Duration(h.requestTimeout.Load()); got != 0 {
+		t.Fatalf("expected default timeout 0, got %v", got)
+	}
+	h.SetRequestTimeout(250 * time.Millisecond)
+	h.SetRequestTimeout(0)
+	h.SetRequestTimeout(-10 * time.Millisecond)
+	if got := time.Duration(h.requestTimeout.Load()); got != 250*time.Millisecond {
+		t.Fatalf("expected valid timeout 250ms preserved, got %v", got)
+	}
+}
+
+func TestHandleChatCompletionsTimeoutDistinction(t *testing.T) {
+	newSlowServer := func(t *testing.T) (*httptest.Server, chan struct{}) {
+		t.Helper()
+		cancelled := make(chan struct{}, 4)
+		abort := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Drain request body so net/http starts background EOF detection for client disconnects.
+			_, _ = io.Copy(io.Discard, r.Body)
+			select {
+			case <-r.Context().Done():
+				cancelled <- struct{}{}
+			case <-abort:
+			}
+		}))
+		t.Cleanup(func() {
+			close(abort)
+			srv.Close()
+		})
+		return srv, cancelled
+	}
+
+	t.Run("gateway timeout returns 504 without tripping breaker", func(t *testing.T) {
+		srv, upstreamCancelled := newSlowServer(t)
+		metrics := telemetry.NewMetricsCollector()
+		reg := cluster.NewClusterRegistry(router.NewHashRing(16), metrics)
+		reg.SetInferenceTimeout(5 * time.Second)
+		worker := cluster.NewWorkerNode("Worker-1", srv.URL, 16, false)
+		reg.RegisterWorker(worker)
+
+		q := scheduler.NewBoundedQueue(8, metrics)
+		batcher := scheduler.NewDynamicBatcher(q, scheduler.BatchConfig{MaxBatchSize: 1, BatchTimeout: 5 * time.Millisecond}, reg.ExecuteBatch, metrics)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		batcher.Start(ctx)
+
+		h := NewProxyHandler(q, reg, metrics, batcher)
+		h.SetRequestTimeout(60 * time.Millisecond)
+
+		rr := httptest.NewRecorder()
+		h.HandleChatCompletions(rr, makeChatRequest(t, context.Background(), false))
+		batcher.Stop()
+
+		select {
+		case <-upstreamCancelled:
+		case <-time.After(time.Second):
+			t.Fatal("upstream request was not cancelled on gateway timeout")
+		}
+		if rr.Code != http.StatusGatewayTimeout || !strings.Contains(rr.Body.String(), "gateway_timeout") {
+			t.Fatalf("expected 504 gateway_timeout, got code=%d body=%s", rr.Code, rr.Body.String())
+		}
+		if worker.Breaker.State() != cluster.StateHealthy {
+			t.Fatalf("expected healthy breaker after gateway timeout, got %s", worker.Breaker.State())
+		}
+		if metrics.Snapshot().ActiveRequests != 0 || worker.Snapshot().ActiveRequests != 0 {
+			t.Fatal("expected active counters balanced to 0")
+		}
+	})
+
+	t.Run("caller deadline does not write 504 or trip breaker", func(t *testing.T) {
+		srv, upstreamCancelled := newSlowServer(t)
+		metrics := telemetry.NewMetricsCollector()
+		reg := cluster.NewClusterRegistry(router.NewHashRing(16), metrics)
+		reg.SetInferenceTimeout(5 * time.Second)
+		worker := cluster.NewWorkerNode("Worker-1", srv.URL, 16, false)
+		reg.RegisterWorker(worker)
+
+		q := scheduler.NewBoundedQueue(8, metrics)
+		batcher := scheduler.NewDynamicBatcher(q, scheduler.BatchConfig{MaxBatchSize: 1, BatchTimeout: 5 * time.Millisecond}, reg.ExecuteBatch, metrics)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		batcher.Start(ctx)
+
+		h := NewProxyHandler(q, reg, metrics, batcher)
+		h.SetRequestTimeout(5 * time.Second)
+
+		callerCtx, cancelCaller := context.WithTimeout(context.Background(), 60*time.Millisecond)
+		defer cancelCaller()
+		rr := httptest.NewRecorder()
+		h.HandleChatCompletions(rr, makeChatRequest(t, callerCtx, false))
+		batcher.Stop()
+
+		select {
+		case <-upstreamCancelled:
+		case <-time.After(time.Second):
+			t.Fatal("upstream request was not cancelled on caller deadline")
+		}
+		if rr.Body.Len() != 0 {
+			t.Fatalf("expected no response written to expired caller context, got code=%d body=%s", rr.Code, rr.Body.String())
+		}
+		if worker.Breaker.State() != cluster.StateHealthy {
+			t.Fatalf("expected healthy breaker after caller deadline, got %s", worker.Breaker.State())
+		}
+		if metrics.Snapshot().ActiveRequests != 0 || worker.Snapshot().ActiveRequests != 0 {
+			t.Fatal("expected active counters balanced to 0")
+		}
+	})
+
+	t.Run("registry inference timeout returns 500 and records breaker failure", func(t *testing.T) {
+		srv, upstreamCancelled := newSlowServer(t)
+		metrics := telemetry.NewMetricsCollector()
+		reg := cluster.NewClusterRegistry(router.NewHashRing(16), metrics)
+		reg.SetInferenceTimeout(60 * time.Millisecond)
+		worker := cluster.NewWorkerNode("Worker-1", srv.URL, 16, false)
+		reg.RegisterWorker(worker)
+
+		q := scheduler.NewBoundedQueue(8, metrics)
+		batcher := scheduler.NewDynamicBatcher(q, scheduler.BatchConfig{MaxBatchSize: 1, BatchTimeout: 5 * time.Millisecond}, reg.ExecuteBatch, metrics)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		batcher.Start(ctx)
+
+		h := NewProxyHandler(q, reg, metrics, batcher)
+		h.SetRequestTimeout(5 * time.Second)
+
+		rr := httptest.NewRecorder()
+		h.HandleChatCompletions(rr, makeChatRequest(t, context.Background(), false))
+		batcher.Stop()
+
+		select {
+		case <-upstreamCancelled:
+		case <-time.After(time.Second):
+			t.Fatal("upstream request was not cancelled on registry inference timeout")
+		}
+		if rr.Code != http.StatusInternalServerError {
+			t.Fatalf("expected 500 on registry inference timeout, got code=%d body=%s", rr.Code, rr.Body.String())
+		}
+		// One failure won't trip threshold=5; verify via a second timeout that it reaches Degraded (2 failures).
+		rr2 := httptest.NewRecorder()
+		batcher2 := scheduler.NewDynamicBatcher(q, scheduler.BatchConfig{MaxBatchSize: 1, BatchTimeout: 5 * time.Millisecond}, reg.ExecuteBatch, metrics)
+		batcher2.Start(ctx)
+		h.HandleChatCompletions(rr2, makeChatRequest(t, context.Background(), false))
+		batcher2.Stop()
+		if worker.Breaker.State() != cluster.StateDegraded {
+			t.Fatalf("expected breaker StateDegraded after 2 registry timeouts, got %s", worker.Breaker.State())
+		}
+		if metrics.Snapshot().ActiveRequests != 0 || worker.Snapshot().ActiveRequests != 0 {
+			t.Fatal("expected active counters balanced to 0")
+		}
+	})
+
+	t.Run("streaming gateway timeout emits SSE error without data: [DONE]", func(t *testing.T) {
+		srv, upstreamCancelled := newSlowServer(t)
+		metrics := telemetry.NewMetricsCollector()
+		reg := cluster.NewClusterRegistry(router.NewHashRing(16), metrics)
+		reg.SetInferenceTimeout(5 * time.Second)
+		worker := cluster.NewWorkerNode("Worker-1", srv.URL, 16, false)
+		reg.RegisterWorker(worker)
+
+		q := scheduler.NewBoundedQueue(8, metrics)
+		batcher := scheduler.NewDynamicBatcher(q, scheduler.BatchConfig{MaxBatchSize: 1, BatchTimeout: 5 * time.Millisecond}, reg.ExecuteBatch, metrics)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		batcher.Start(ctx)
+
+		h := NewProxyHandler(q, reg, metrics, batcher)
+		h.SetRequestTimeout(60 * time.Millisecond)
+
+		rr := &countingFlushRecorder{ResponseRecorder: httptest.NewRecorder()}
+		h.HandleChatCompletions(rr, makeChatRequest(t, context.Background(), true))
+		batcher.Stop()
+
+		select {
+		case <-upstreamCancelled:
+		case <-time.After(time.Second):
+			t.Fatal("upstream request was not cancelled on streaming gateway timeout")
+		}
+		if rr.writeHeaderCalls != 1 || rr.Code != http.StatusOK {
+			t.Fatalf("expected single 200 SSE header, got calls=%d code=%d", rr.writeHeaderCalls, rr.Code)
+		}
+		body := rr.Body.String()
+		if !strings.Contains(body, `"error":`) || strings.Contains(body, "data: [DONE]") {
+			t.Fatalf("expected SSE error event without data: [DONE], got %s", body)
+		}
+		if worker.Breaker.State() != cluster.StateHealthy {
+			t.Fatalf("expected healthy breaker after streaming gateway timeout, got %s", worker.Breaker.State())
+		}
+		if metrics.Snapshot().ActiveRequests != 0 || worker.Snapshot().ActiveRequests != 0 {
+			t.Fatal("expected active counters balanced to 0")
+		}
+	})
+}

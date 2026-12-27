@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"omniserve/internal/cluster"
@@ -56,10 +57,32 @@ type UsageTelemetry struct {
 
 // ProxyHandler encapsulates HTTP endpoints for the OmniServe-Go gateway.
 type ProxyHandler struct {
-	queue    *scheduler.BoundedQueue
-	registry *cluster.ClusterRegistry
-	metrics  *telemetry.MetricsCollector
-	batcher  *scheduler.DynamicBatcher
+	queue          *scheduler.BoundedQueue
+	registry       *cluster.ClusterRegistry
+	metrics        *telemetry.MetricsCollector
+	batcher        *scheduler.DynamicBatcher
+	requestTimeout atomic.Int64 // Optional per-request gateway timeout in nanoseconds (0 = disabled).
+}
+
+// SetRequestTimeout configures an optional per-request gateway timeout.
+// Non-positive values are ignored so an existing valid configuration is preserved.
+func (p *ProxyHandler) SetRequestTimeout(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	p.requestTimeout.Store(int64(d))
+}
+
+func writeGatewayTimeout(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusGatewayTimeout)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error": map[string]string{
+			"message": "Gateway request deadline exceeded.",
+			"type":    "server_error",
+			"code":    "gateway_timeout",
+		},
+	})
 }
 
 // NewProxyHandler instantiates the HTTP gateway handler.
@@ -137,8 +160,26 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 	prefix, prefixHash := router.ExtractAndHash(reqPayload.Messages, reqPayload.Prompt)
 
 	reqID := generateRequestID()
-	reqCtx, cancel := context.WithCancel(r.Context())
+	reqTimeout := time.Duration(p.requestTimeout.Load())
+	var reqCtx context.Context
+	var cancel context.CancelFunc
+	if reqTimeout > 0 {
+		reqCtx, cancel = context.WithTimeout(r.Context(), reqTimeout)
+	} else {
+		reqCtx, cancel = context.WithCancel(r.Context())
+	}
 	defer cancel()
+
+	// Avoid enqueueing requests that are already cancelled or past their deadline.
+	if err := reqCtx.Err(); err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			writeGatewayTimeout(w)
+		}
+		return
+	}
 
 	req := &scheduler.Request{
 		ID:              reqID,
@@ -164,6 +205,16 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 	// Push to bounded queue with backpressure (429 on full, 503 on closed/other failure).
 	if err := p.queue.Push(req); err != nil {
 		p.metrics.DecActiveRequests(false)
+
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if r.Context().Err() != nil {
+				return
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				writeGatewayTimeout(w)
+			}
+			return
+		}
 
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -205,7 +256,8 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	// Non-streaming response: accumulate all tokens while respecting client cancellation.
+	// Non-streaming response: accumulate all tokens while respecting client cancellation
+	// and any optional gateway-configured request deadline.
 	var sb strings.Builder
 	var lastChunk scheduler.StreamChunk
 	sawLast := false
@@ -213,6 +265,14 @@ readLoop:
 	for !sawLast {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-reqCtx.Done():
+			if r.Context().Err() != nil {
+				return
+			}
+			if errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
+				writeGatewayTimeout(w)
+			}
 			return
 		case chunk, ok := <-req.ResponseChan:
 			if !ok {
@@ -237,6 +297,13 @@ readLoop:
 	}
 
 	if !sawLast {
+		if r.Context().Err() != nil {
+			return
+		}
+		if errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
+			writeGatewayTimeout(w)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadGateway)
 		_ = json.NewEncoder(w).Encode(map[string]any{

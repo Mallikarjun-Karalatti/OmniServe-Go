@@ -2296,3 +2296,70 @@ func TestExecuteRequestRealConcurrentRequests(t *testing.T) {
 		t.Fatalf("unexpected metrics snapshot: active=%d ok=%d", snap.ActiveRequests, snap.SuccessfulRequests)
 	}
 }
+
+func TestExecuteRequestPreExpiredSkipsWorkerSelectionAndCache(t *testing.T) {
+	t.Run("empty registry closes without ErrNoAvailableWorkers", func(t *testing.T) {
+		metrics := telemetry.NewMetricsCollector()
+		reg := NewClusterRegistry(router.NewHashRing(16), metrics)
+
+		expiredCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+		req := &scheduler.Request{
+			ID:           "expired-no-workers",
+			ResponseChan: make(chan scheduler.StreamChunk, 1),
+			Context:      expiredCtx,
+		}
+		metrics.IncActiveRequests()
+		reg.ExecuteRequest(context.Background(), req)
+
+		if ch, ok := <-req.ResponseChan; ok {
+			t.Fatalf("expected closed empty ResponseChan, got %+v", ch)
+		}
+		if snap := metrics.Snapshot(); snap.ActiveRequests != 0 || snap.SuccessfulRequests != 0 {
+			t.Fatalf("expected active=0 ok=0, got active=%d ok=%d", snap.ActiveRequests, snap.SuccessfulRequests)
+		}
+	})
+
+	t.Run("queued then expired before dequeue leaves worker and KV cache untouched", func(t *testing.T) {
+		reg, worker, metrics := newTestRegistry(true)
+		q := scheduler.NewBoundedQueue(4, metrics)
+
+		reqCtx, cancel := context.WithCancel(context.Background())
+		const prefixHash = uint64(0xdeadbeef)
+		req := &scheduler.Request{
+			ID:           "queued-expire",
+			PrefixHash:   prefixHash,
+			ResponseChan: make(chan scheduler.StreamChunk, 1),
+			Context:      reqCtx,
+		}
+		metrics.IncActiveRequests()
+		if err := q.Push(req); err != nil {
+			t.Fatalf("push failed: %v", err)
+		}
+
+		// Expire while sitting in queue.
+		cancel()
+		dequeued := q.PopNowait()
+		if dequeued == nil {
+			t.Fatal("expected to dequeue expired request")
+		}
+		reg.ExecuteRequest(context.Background(), dequeued)
+
+		if ch, ok := <-req.ResponseChan; ok {
+			t.Fatalf("expected closed empty ResponseChan, got %+v", ch)
+		}
+		if ws := worker.Snapshot(); ws.ActiveRequests != 0 || ws.TotalRequests != 0 || ws.KVCacheHits != 0 {
+			t.Fatalf("expected worker untouched, got %+v", ws)
+		}
+		if worker.CheckKVCache(prefixHash) {
+			t.Fatal("expected KV cache not to be populated for expired request")
+		}
+		if _, failCount, _, _ := breakerSnapshot(worker.Breaker); failCount != 0 {
+			t.Fatalf("expected failCount=0, got %d", failCount)
+		}
+		if snap := metrics.Snapshot(); snap.ActiveRequests != 0 || snap.SuccessfulRequests != 0 || snap.KVCacheMisses != 0 {
+			t.Fatalf("expected active=0 ok=0 kvMisses=0, got active=%d ok=%d misses=%d",
+				snap.ActiveRequests, snap.SuccessfulRequests, snap.KVCacheMisses)
+		}
+	})
+}

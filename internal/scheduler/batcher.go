@@ -184,6 +184,44 @@ func (b *DynamicBatcher) snapshotConfig() BatchConfig {
 	return b.config
 }
 
+func requestDeadline(req *Request) (time.Time, bool) {
+	if req == nil || req.Context == nil {
+		return time.Time{}, false
+	}
+	return req.Context.Deadline()
+}
+
+func requestExpired(req *Request) bool {
+	return req != nil && req.Context != nil && req.Context.Err() != nil
+}
+
+func effectiveBatchWait(now time.Time, batchTimeout time.Duration, earliest time.Time, hasDeadline bool) time.Duration {
+	wait := batchTimeout
+	if hasDeadline {
+		rem := earliest.Sub(now)
+		if rem <= 0 {
+			return 0
+		}
+		if rem < wait {
+			wait = rem
+		}
+	}
+	if wait < 0 {
+		return 0
+	}
+	return wait
+}
+
+func resetTimer(timer *time.Timer, d time.Duration) {
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	timer.Reset(d)
+}
+
 // runLoop is the continuous collection and dispatch loop.
 func (b *DynamicBatcher) runLoop(parentCtx context.Context) {
 	defer b.loopWG.Done()
@@ -235,22 +273,60 @@ func (b *DynamicBatcher) runLoop(parentCtx context.Context) {
 			continue
 		}
 
-		// Step 4: Accumulate up to cfg.MaxBatchSize or until cfg.BatchTimeout expires.
-		timer := time.NewTimer(cfg.BatchTimeout)
+		// Step 4: Accumulate up to cfg.MaxBatchSize or until cfg.BatchTimeout / earliest request deadline.
+		earliest, hasDeadline := requestDeadline(firstReq)
+		if requestExpired(firstReq) {
+			b.dispatchBatch(batch, batchPtr)
+			continue
+		}
+
+		now := time.Now()
+		wait := effectiveBatchWait(now, cfg.BatchTimeout, earliest, hasDeadline)
+		if wait == 0 {
+			b.dispatchBatch(batch, batchPtr)
+			continue
+		}
+
+		timer := time.NewTimer(wait)
+		batchDeadline := now.Add(wait)
 		shuttingDown := false
 		doneCollecting := false
 
 		for len(batch) < cfg.MaxBatchSize && !doneCollecting {
+			deadlineTightened := false
 			for len(batch) < cfg.MaxBatchSize {
 				req := b.queue.PopNowait()
 				if req == nil {
 					break
 				}
 				batch = append(batch, req)
+				if requestExpired(req) {
+					doneCollecting = true
+					break
+				}
+				if d, ok := requestDeadline(req); ok && (!hasDeadline || d.Before(earliest)) {
+					earliest = d
+					hasDeadline = true
+					deadlineTightened = true
+				}
 			}
 
-			if len(batch) >= cfg.MaxBatchSize {
+			if len(batch) >= cfg.MaxBatchSize || doneCollecting {
 				break
+			}
+
+			if deadlineTightened {
+				checkNow := time.Now()
+				newWait := effectiveBatchWait(checkNow, cfg.BatchTimeout, earliest, hasDeadline)
+				if newWait == 0 {
+					doneCollecting = true
+					break
+				}
+				candidate := checkNow.Add(newWait)
+				if candidate.Before(batchDeadline) {
+					resetTimer(timer, newWait)
+					batchDeadline = candidate
+				}
 			}
 
 			select {
