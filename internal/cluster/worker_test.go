@@ -1,6 +1,10 @@
 package cluster
 
 import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -196,5 +200,209 @@ func TestWorkerDecActiveFloorZeroConcurrent(t *testing.T) {
 	wg.Wait()
 	if got := atomic.LoadInt64(&w.ActiveRequests); got != 0 {
 		t.Fatalf("expected ActiveRequests floored at 0, got %d", got)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func assertBreakerUnchanged(t *testing.T, label string, beforeState WorkerState, beforeFail, beforeOK int64, beforeChange time.Time, cb *CircuitBreaker) {
+	t.Helper()
+	afterState, afterFail, afterOK, afterChange := breakerSnapshot(cb)
+	if afterState != beforeState || afterFail != beforeFail || afterOK != beforeOK || !afterChange.Equal(beforeChange) {
+		t.Fatalf("%s altered breaker: before=(%s,%d,%d,%v) after=(%s,%d,%d,%v)",
+			label, beforeState, beforeFail, beforeOK, beforeChange,
+			afterState, afterFail, afterOK, afterChange)
+	}
+}
+
+func TestWorkerPingMockHealthyFailureAndCancelled(t *testing.T) {
+	w := NewWorkerNode("Worker-1", "http://127.0.0.1:9001", 16, true)
+
+	// Healthy mock records success.
+	if !w.Ping(context.Background(), nil) {
+		t.Fatal("expected healthy mock ping to return true")
+	}
+	if _, failCount, okCount, _ := breakerSnapshot(w.Breaker); failCount != 0 || okCount != 1 {
+		t.Fatalf("expected fail=0 ok=1, got fail=%d ok=%d", failCount, okCount)
+	}
+
+	// Pre-cancelled context on mock skips breaker update.
+	beforeState, beforeFail, beforeOK, beforeChange := breakerSnapshot(w.Breaker)
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if w.Ping(cancelledCtx, nil) {
+		t.Fatal("expected cancelled mock ping to return false")
+	}
+	assertBreakerUnchanged(t, "pre-cancelled mock ping", beforeState, beforeFail, beforeOK, beforeChange, w.Breaker)
+
+	// Pre-expired context on mock also skips breaker update.
+	expiredCtx, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelExpired()
+	if w.Ping(expiredCtx, nil) {
+		t.Fatal("expected expired mock ping to return false")
+	}
+	assertBreakerUnchanged(t, "pre-expired mock ping", beforeState, beforeFail, beforeOK, beforeChange, w.Breaker)
+
+	// Nil context normalizes to background and succeeds on healthy mock.
+	//nolint:staticcheck // Intentionally testing nil context normalization.
+	if !w.Ping(nil, nil) {
+		t.Fatal("expected nil-context mock ping to normalize and return true")
+	}
+
+	// Simulated failure on live context records breaker failure.
+	w.mu.Lock()
+	w.simulatedFailure = true
+	w.mu.Unlock()
+	if w.Ping(context.Background(), nil) {
+		t.Fatal("expected failed mock ping to return false")
+	}
+	if _, failCount, okCount, _ := breakerSnapshot(w.Breaker); failCount != 1 || okCount != 0 {
+		t.Fatalf("expected fail=1 ok=0 after mock failure, got fail=%d ok=%d", failCount, okCount)
+	}
+}
+
+func TestWorkerPingHTTPSuccessAndNon2xxFailure(t *testing.T) {
+	status := atomic.Int32{}
+	status.Store(http.StatusOK)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(int(status.Load()))
+	}))
+	defer srv.Close()
+
+	w := NewWorkerNode("Worker-1", srv.URL, 16, false)
+	if !w.Ping(context.Background(), srv.Client()) {
+		t.Fatal("expected 200 OK ping to return true")
+	}
+	if _, failCount, okCount, _ := breakerSnapshot(w.Breaker); failCount != 0 || okCount != 1 {
+		t.Fatalf("expected fail=0 ok=1 after 200, got fail=%d ok=%d", failCount, okCount)
+	}
+
+	status.Store(http.StatusServiceUnavailable)
+	if w.Ping(context.Background(), srv.Client()) {
+		t.Fatal("expected 503 ping to return false")
+	}
+	if _, failCount, okCount, _ := breakerSnapshot(w.Breaker); failCount != 1 || okCount != 0 {
+		t.Fatalf("expected fail=1 ok=0 after 503, got fail=%d ok=%d", failCount, okCount)
+	}
+}
+
+func TestWorkerPingHTTPTransportErrorRecordsFailure(t *testing.T) {
+	client := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return nil, errors.New("connection refused")
+		}),
+	}
+	w := NewWorkerNode("Worker-1", "http://example.invalid", 16, false)
+
+	if w.Ping(context.Background(), client) {
+		t.Fatal("expected transport error ping to return false")
+	}
+	if _, failCount, _, _ := breakerSnapshot(w.Breaker); failCount != 1 {
+		t.Fatalf("expected failCount=1 after transport error, got %d", failCount)
+	}
+}
+
+func TestWorkerPingHTTPInFlightCancelLeavesBreakerUnchanged(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(*WorkerNode)
+	}{
+		{
+			name:  "from healthy state",
+			setup: func(w *WorkerNode) {},
+		},
+		{
+			name: "from degraded state with partial recovery",
+			setup: func(w *WorkerNode) {
+				w.Breaker.RecordFailure()
+				w.Breaker.RecordFailure()
+				w.Breaker.RecordSuccess()
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			started := make(chan struct{})
+			client := &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					close(started)
+					<-req.Context().Done()
+					return nil, req.Context().Err()
+				}),
+			}
+			w := NewWorkerNode("Worker-1", "http://example.invalid", 16, false)
+			tc.setup(w)
+			beforeState, beforeFail, beforeOK, beforeChange := breakerSnapshot(w.Breaker)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan bool, 1)
+			go func() {
+				done <- w.Ping(ctx, client)
+			}()
+
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				cancel()
+				t.Fatal("ping request never started")
+			}
+			cancel()
+
+			select {
+			case ok := <-done:
+				if ok {
+					t.Fatal("expected cancelled ping to return false")
+				}
+			case <-time.After(time.Second):
+				t.Fatal("ping did not return promptly after cancellation")
+			}
+
+			assertBreakerUnchanged(t, "in-flight cancel", beforeState, beforeFail, beforeOK, beforeChange, w.Breaker)
+		})
+	}
+}
+
+func TestWorkerPingHTTPDeadlineExceededRecordsFailure(t *testing.T) {
+	started := make(chan struct{})
+	client := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			close(started)
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		}),
+	}
+	w := NewWorkerNode("Worker-1", "http://example.invalid", 16, false)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+
+	done := make(chan bool, 1)
+	go func() {
+		done <- w.Ping(ctx, client)
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		cancel()
+		t.Fatal("ping request never entered RoundTrip before timeout")
+	}
+
+	select {
+	case ok := <-done:
+		if ok {
+			t.Fatal("expected timed-out ping to return false")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("ping did not return promptly after deadline exceeded")
+	}
+	if _, failCount, _, _ := breakerSnapshot(w.Breaker); failCount != 1 {
+		t.Fatalf("expected failCount=1 after DeadlineExceeded timeout, got %d", failCount)
 	}
 }
