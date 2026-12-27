@@ -351,3 +351,118 @@ func waitForWaiters(t *testing.T, q *BoundedQueue, want int) {
 	}
 	t.Fatalf("timed out waiting for %d queued waiters", want)
 }
+
+func TestBoundedQueuePopNowaitDrainsAfterClose(t *testing.T) {
+	metrics := telemetry.NewMetricsCollector()
+	q := NewBoundedQueue(10, metrics)
+
+	t0 := time.Now()
+	inputs := []*Request{
+		{ID: "low-1", Priority: 1, ArrivalTime: t0},
+		{ID: "high-1", Priority: 10, ArrivalTime: t0.Add(1 * time.Millisecond)},
+		{ID: "low-2", Priority: 1, ArrivalTime: t0.Add(2 * time.Millisecond)},
+		{ID: "high-2", Priority: 10, ArrivalTime: t0.Add(3 * time.Millisecond)},
+		{ID: "mid-1", Priority: 5, ArrivalTime: t0.Add(4 * time.Millisecond)},
+	}
+	for _, r := range inputs {
+		if err := q.Push(r); err != nil {
+			t.Fatalf("push %s failed: %v", r.ID, err)
+		}
+	}
+
+	q.Close()
+
+	// Push after Close must still fail with ErrQueueClosed.
+	if err := q.Push(&Request{ID: "rejected"}); !errors.Is(err, ErrQueueClosed) {
+		t.Fatalf("expected ErrQueueClosed after Close, got %v", err)
+	}
+
+	wantOrder := []string{"high-1", "high-2", "mid-1", "low-1", "low-2"}
+	for _, wantID := range wantOrder {
+		got := q.PopNowait()
+		if got == nil {
+			t.Fatalf("expected %s, got nil", wantID)
+		}
+		if got.ID != wantID {
+			t.Fatalf("expected %s, got %s", wantID, got.ID)
+		}
+	}
+
+	if got := q.PopNowait(); got != nil {
+		t.Fatalf("expected nil once drained, got %v", got)
+	}
+	if depth := metrics.Snapshot().QueueDepth; depth != 0 {
+		t.Fatalf("expected QueueDepth=0 after draining closed queue, got %d", depth)
+	}
+}
+
+func TestBoundedQueueCloseIdempotentAndClosesNotify(t *testing.T) {
+	q := NewBoundedQueue(4, nil)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			q.Close()
+		}()
+	}
+	wg.Wait()
+
+	// Repeated Close must remain a no-op.
+	q.Close()
+
+	select {
+	case _, ok := <-q.Notify():
+		if ok {
+			t.Fatal("expected Notify channel to be closed after Close")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for closed Notify channel")
+	}
+}
+
+func TestBoundedQueueCloseWithBufferedNotify(t *testing.T) {
+	metrics := telemetry.NewMetricsCollector()
+	q := NewBoundedQueue(4, metrics)
+
+	want := &Request{ID: "buffered-item", Priority: 1}
+	if err := q.Push(want); err != nil {
+		t.Fatalf("push failed: %v", err)
+	}
+
+	q.Close()
+
+	// First receive delivers the buffered push notification.
+	select {
+	case _, ok := <-q.Notify():
+		if !ok {
+			t.Fatal("expected buffered notification before closed signal")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out reading buffered notification")
+	}
+
+	// Draining via PopNowait still yields the queued item.
+	got := q.PopNowait()
+	if got != want {
+		t.Fatalf("expected %v, got %v", want, got)
+	}
+
+	// Next receive observes the closed channel.
+	select {
+	case _, ok := <-q.Notify():
+		if ok {
+			t.Fatal("expected Notify channel to be closed after buffered notification")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out reading closed Notify signal")
+	}
+
+	if q.PopNowait() != nil {
+		t.Fatal("expected nil after queue drained")
+	}
+	if depth := metrics.Snapshot().QueueDepth; depth != 0 {
+		t.Fatalf("expected QueueDepth=0, got %d", depth)
+	}
+}
