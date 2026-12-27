@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sync"
@@ -11,6 +12,9 @@ import (
 
 	"omniserve/internal/scheduler"
 )
+
+// ErrIncompleteStream is returned when ResponseChan closes before an IsLast chunk arrives.
+var ErrIncompleteStream = errors.New("upstream stream closed before completion")
 
 var bufferPool = sync.Pool{
 	New: func() any {
@@ -61,6 +65,14 @@ func StreamSSEResponse(
 	req *scheduler.Request,
 	modelName string,
 ) error {
+	if req == nil || req.ResponseChan == nil {
+		if req != nil && req.CancelFunc != nil {
+			req.CancelFunc()
+		}
+		http.Error(w, "Invalid stream request", http.StatusInternalServerError)
+		return fmt.Errorf("invalid stream request: nil request or response channel")
+	}
+
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "Streaming unsupported by client connection", http.StatusInternalServerError)
@@ -91,31 +103,31 @@ func StreamSSEResponse(
 
 		case chunk, ok := <-req.ResponseChan:
 			if !ok {
-				// Channel closed, write final SSE [DONE]
-				buf := GetBuffer()
-				buf.WriteString("data: [DONE]\n\n")
-				_, _ = w.Write(buf.Bytes())
-				flusher.Flush()
-				PutBuffer(buf)
-				return nil
+				// Channel closed before receiving an IsLast chunk; report an SSE error without [DONE].
+				errPayload := map[string]any{
+					"error": map[string]string{
+						"message": ErrIncompleteStream.Error(),
+						"type":    "server_error",
+						"code":    "incomplete_stream",
+					},
+				}
+				if writeErr := writeSSEError(w, flusher, req, errPayload); writeErr != nil {
+					return writeErr
+				}
+				return ErrIncompleteStream
 			}
 
 			if chunk.Err != nil {
-				// Write error payload
-				buf := GetBuffer()
+				// Write error payload without [DONE].
 				errPayload := map[string]any{
 					"error": map[string]string{
 						"message": chunk.Err.Error(),
 						"type":    "server_error",
 					},
 				}
-				data, _ := json.Marshal(errPayload)
-				buf.WriteString("data: ")
-				buf.Write(data)
-				buf.WriteString("\n\n")
-				_, _ = w.Write(buf.Bytes())
-				flusher.Flush()
-				PutBuffer(buf)
+				if writeErr := writeSSEError(w, flusher, req, errPayload); writeErr != nil {
+					return writeErr
+				}
 				return chunk.Err
 			}
 
@@ -180,6 +192,32 @@ func StreamSSEResponse(
 			}
 		}
 	}
+}
+
+// writeSSEError writes a single SSE error event using a pooled buffer.
+// On write failure, it cancels the upstream request when CancelFunc is set
+// and returns the write error.
+func writeSSEError(
+	w http.ResponseWriter,
+	flusher http.Flusher,
+	req *scheduler.Request,
+	payload map[string]any,
+) error {
+	buf := GetBuffer()
+	defer PutBuffer(buf)
+
+	data, _ := json.Marshal(payload)
+	buf.WriteString("data: ")
+	buf.Write(data)
+	buf.WriteString("\n\n")
+	if _, writeErr := w.Write(buf.Bytes()); writeErr != nil {
+		if req.CancelFunc != nil {
+			req.CancelFunc()
+		}
+		return writeErr
+	}
+	flusher.Flush()
+	return nil
 }
 
 // StreamMetricsSSE streams real-time telemetry snapshots every interval (e.g. 500ms) to clients.
