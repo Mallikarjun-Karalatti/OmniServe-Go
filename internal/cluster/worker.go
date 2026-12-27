@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"math"
 	"net/http"
 	"sync"
@@ -261,7 +262,17 @@ func (w *WorkerNode) IsSimulatedFailure() bool {
 }
 
 // Ping performs a health check against the worker backend.
+// Pre-cancelled/expired contexts and in-flight context.Canceled errors return false
+// without altering circuit-breaker state; health-check timeouts (DeadlineExceeded),
+// transport errors, and non-2xx responses record a breaker failure.
 func (w *WorkerNode) Ping(ctx context.Context, client *http.Client) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+
 	if w.IsMock {
 		w.mu.RLock()
 		fail := w.simulatedFailure
@@ -282,8 +293,20 @@ func (w *WorkerNode) Ping(ctx context.Context, client *http.Client) bool {
 	}
 
 	resp, err := client.Do(req)
-	if err != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if err != nil {
 		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		// Shutdown/caller cancellation is not evidence of an unhealthy worker;
+		// timeouts (context.DeadlineExceeded) and other transport errors still count.
+		if errors.Is(err, context.Canceled) {
+			return false
+		}
+		w.Breaker.RecordFailure()
+		return false
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if resp.Body != nil {
 			_ = resp.Body.Close()
 		}
 		w.Breaker.RecordFailure()
