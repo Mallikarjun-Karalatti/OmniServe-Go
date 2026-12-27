@@ -2,12 +2,15 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"omniserve/internal/telemetry"
 )
+
+// ErrNilBatchHandler is sent to queued requests if a DynamicBatcher runs with a nil handler.
+var ErrNilBatchHandler = errors.New("batch handler is nil")
 
 // BatchConfig defines the timing and sizing bounds for dynamic batching.
 type BatchConfig struct {
@@ -24,21 +27,46 @@ func DefaultBatchConfig() BatchConfig {
 }
 
 // BatchHandler defines the function signature called when a batch is ready.
+//
+// Ownership contract: a handler owns sending on each request's ResponseChan
+// while running and must finish (or stop) any goroutines it spawns before
+// returning. If a handler may return a non-nil error after completing a subset
+// of requests in the batch, it must close those completed requests via
+// Request.CloseResponse or Request.CompleteWithError rather than raw close.
+// DynamicBatcher calls Request.CompleteWithError(err) for every request in the
+// batch when handler returns a non-nil error (or is nil).
 type BatchHandler func(ctx context.Context, batch []*Request) error
 
+type batcherState int
+
+const (
+	stateIdle batcherState = iota
+	stateRunning
+	stateStopping
+	stateStopped
+)
+
 // DynamicBatcher gathers incoming queued requests into time- and size-bounded batches.
+// Stop is terminal: once stopped, Start is a no-op; create a new DynamicBatcher to restart.
 type DynamicBatcher struct {
-	queue     *BoundedQueue
-	config    BatchConfig
-	handler   BatchHandler
-	metrics   *telemetry.MetricsCollector
+	queue   *BoundedQueue
+	handler BatchHandler
+	metrics *telemetry.MetricsCollector
+
+	configMu sync.RWMutex
+	config   BatchConfig
+
 	slicePool sync.Pool
 
-	ctx       context.Context
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	running   atomic.Bool
-	stopCh    chan struct{}
+	lifecycleMu    sync.Mutex
+	state          batcherState
+	stopCh         chan struct{}
+	doneCh         chan struct{}
+	dispatchCtx    context.Context
+	dispatchCancel context.CancelFunc
+
+	loopWG     sync.WaitGroup
+	dispatchWG sync.WaitGroup
 }
 
 // NewDynamicBatcher creates a continuous dynamic batcher with sync.Pool optimization.
@@ -61,6 +89,8 @@ func NewDynamicBatcher(
 		handler: handler,
 		metrics: metrics,
 		stopCh:  make(chan struct{}),
+		doneCh:  make(chan struct{}),
+		state:   stateIdle,
 	}
 
 	// sync.Pool for zero-allocation batch slices
@@ -75,29 +105,71 @@ func NewDynamicBatcher(
 }
 
 // Start launches the background batcher collection loop.
+// Start is idempotent while running and a no-op after Stop has been called.
 func (b *DynamicBatcher) Start(parentCtx context.Context) {
-	if b.running.Swap(true) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+
+	b.lifecycleMu.Lock()
+	if b.state != stateIdle {
+		b.lifecycleMu.Unlock()
 		return
 	}
-	b.ctx, b.cancel = context.WithCancel(parentCtx)
-	b.wg.Add(1)
-	go b.runLoop()
+
+	// Handlers keep a live context (preserving values) while draining on shutdown
+	// or parentCtx cancellation. Individual client disconnects cancel req.Context only.
+	b.dispatchCtx, b.dispatchCancel = context.WithCancel(context.WithoutCancel(parentCtx))
+	b.state = stateRunning
+	b.loopWG.Add(1)
+	b.lifecycleMu.Unlock()
+
+	go b.runLoop(parentCtx)
 }
 
-// Stop gracefully stops the dynamic batcher, draining remaining items.
+// Stop gracefully and terminally stops the dynamic batcher, draining remaining
+// queued items with a live dispatch context. Stop is safe for concurrent and
+// repeated calls: every caller blocks until both the collection loop and all
+// dispatched batch handlers have finished.
 func (b *DynamicBatcher) Stop() {
-	if !b.running.Swap(false) {
+	b.lifecycleMu.Lock()
+	switch b.state {
+	case stateIdle:
+		b.state = stateStopped
+		close(b.stopCh)
+		close(b.doneCh)
+		b.lifecycleMu.Unlock()
+		return
+	case stateRunning:
+		b.state = stateStopping
+		close(b.stopCh)
+		b.lifecycleMu.Unlock()
+	case stateStopping, stateStopped:
+		done := b.doneCh
+		b.lifecycleMu.Unlock()
+		<-done
 		return
 	}
-	if b.cancel != nil {
-		b.cancel()
+
+	// Enforce shutdown boundary: wait for collection loop exit before waiting on
+	// dispatched handlers so no new dispatchWG.Add(1) can race with dispatchWG.Wait().
+	b.loopWG.Wait()
+	b.dispatchWG.Wait()
+
+	if b.dispatchCancel != nil {
+		b.dispatchCancel()
 	}
-	close(b.stopCh)
-	b.wg.Wait()
+
+	b.lifecycleMu.Lock()
+	b.state = stateStopped
+	close(b.doneCh)
+	b.lifecycleMu.Unlock()
 }
 
-// UpdateConfig allows hot-reloading batching parameters.
+// UpdateConfig safely hot-reloads batching parameters for subsequent collection cycles.
 func (b *DynamicBatcher) UpdateConfig(cfg BatchConfig) {
+	b.configMu.Lock()
+	defer b.configMu.Unlock()
 	if cfg.MaxBatchSize > 0 {
 		b.config.MaxBatchSize = cfg.MaxBatchSize
 	}
@@ -106,13 +178,19 @@ func (b *DynamicBatcher) UpdateConfig(cfg BatchConfig) {
 	}
 }
 
+func (b *DynamicBatcher) snapshotConfig() BatchConfig {
+	b.configMu.RLock()
+	defer b.configMu.RUnlock()
+	return b.config
+}
+
 // runLoop is the continuous collection and dispatch loop.
-func (b *DynamicBatcher) runLoop() {
-	defer b.wg.Done()
+func (b *DynamicBatcher) runLoop(parentCtx context.Context) {
+	defer b.loopWG.Done()
 
 	for {
 		select {
-		case <-b.ctx.Done():
+		case <-parentCtx.Done():
 			b.drainRemaining()
 			return
 		case <-b.stopCh:
@@ -121,16 +199,17 @@ func (b *DynamicBatcher) runLoop() {
 		default:
 		}
 
-		// Step 1: Wait for at least one item from the queue
+		// Step 1: Wait for at least one item from the queue.
 		firstReq := b.queue.PopNowait()
 		if firstReq == nil {
 			select {
-			case <-b.ctx.Done():
+			case <-parentCtx.Done():
+				b.drainRemaining()
 				return
 			case <-b.stopCh:
+				b.drainRemaining()
 				return
 			case <-b.queue.Notify():
-				// An item arrived, pull it
 				firstReq = b.queue.PopNowait()
 				if firstReq == nil {
 					continue
@@ -138,24 +217,27 @@ func (b *DynamicBatcher) runLoop() {
 			}
 		}
 
-		// Step 2: Acquire a batch slice from sync.Pool
+		// Step 2: Snapshot configuration once per collection cycle.
+		cfg := b.snapshotConfig()
+
+		// Step 3: Acquire a batch slice from sync.Pool.
 		batchPtr := b.slicePool.Get().(*[]*Request)
 		batch := (*batchPtr)[:0]
 		batch = append(batch, firstReq)
 
-		// If MaxBatchSize is 1 (immediate forwarding baseline), dispatch right away
-		if b.config.MaxBatchSize <= 1 {
+		// If MaxBatchSize is 1 (immediate forwarding baseline), dispatch right away.
+		if cfg.MaxBatchSize <= 1 {
 			b.dispatchBatch(batch, batchPtr)
 			continue
 		}
 
-		// Step 3: Accumulate up to MaxBatchSize or until BatchTimeout expires
-		timer := time.NewTimer(b.config.BatchTimeout)
-		batchFull := false
+		// Step 4: Accumulate up to cfg.MaxBatchSize or until cfg.BatchTimeout expires.
+		timer := time.NewTimer(cfg.BatchTimeout)
+		shuttingDown := false
+		doneCollecting := false
 
-		for len(batch) < b.config.MaxBatchSize && !batchFull {
-			// Drain any immediately available queued requests
-			for len(batch) < b.config.MaxBatchSize {
+		for len(batch) < cfg.MaxBatchSize && !doneCollecting {
+			for len(batch) < cfg.MaxBatchSize {
 				req := b.queue.PopNowait()
 				if req == nil {
 					break
@@ -163,26 +245,24 @@ func (b *DynamicBatcher) runLoop() {
 				batch = append(batch, req)
 			}
 
-			if len(batch) >= b.config.MaxBatchSize {
-				batchFull = true
+			if len(batch) >= cfg.MaxBatchSize {
 				break
 			}
 
-			// Wait for more items or timer expiration
 			select {
-			case <-b.ctx.Done():
-				batchFull = true
+			case <-parentCtx.Done():
+				shuttingDown = true
+				doneCollecting = true
 			case <-b.stopCh:
-				batchFull = true
+				shuttingDown = true
+				doneCollecting = true
 			case <-timer.C:
-				// Batch timeout expired, time to dispatch
-				batchFull = true
+				doneCollecting = true
 			case <-b.queue.Notify():
-				// More items arrived, continue loop to drain
+				// More items arrived; loop to drain.
 			}
 		}
 
-		// Clean up timer
 		if !timer.Stop() {
 			select {
 			case <-timer.C:
@@ -190,12 +270,19 @@ func (b *DynamicBatcher) runLoop() {
 			}
 		}
 
-		// Step 4: Dispatch the batch
+		// Step 5: Dispatch the collected (or partial) batch with the live dispatch context.
 		b.dispatchBatch(batch, batchPtr)
+
+		if shuttingDown {
+			b.drainRemaining()
+			return
+		}
 	}
 }
 
 // dispatchBatch emits the batch to the handler and recycles the slice back to sync.Pool.
+// It must only be called from runLoop so dispatchWG.Add(1) always happens before
+// loopWG.Wait() returns.
 func (b *DynamicBatcher) dispatchBatch(batch []*Request, batchPtr *[]*Request) {
 	if len(batch) == 0 {
 		*batchPtr = batch[:0]
@@ -208,13 +295,12 @@ func (b *DynamicBatcher) dispatchBatch(batch []*Request, batchPtr *[]*Request) {
 		b.metrics.RecordBatch(batchSize)
 	}
 
-	// Dispatch batch to handler in a separate goroutine or synchronously
-	// We handle recycling after execution completes
-	b.wg.Add(1)
+	ctx := b.dispatchCtx
+	b.dispatchWG.Add(1)
 	go func(items []*Request, ptr *[]*Request) {
-		defer b.wg.Done()
+		defer b.dispatchWG.Done()
 		defer func() {
-			// Zero out references to avoid memory leaks before returning to pool
+			// Zero out references to avoid memory leaks before returning to pool.
 			for i := range items {
 				items[i] = nil
 			}
@@ -222,22 +308,48 @@ func (b *DynamicBatcher) dispatchBatch(batch []*Request, batchPtr *[]*Request) {
 			b.slicePool.Put(ptr)
 		}()
 
-		if b.handler != nil {
-			_ = b.handler(b.ctx, items)
+		if b.handler == nil {
+			for _, req := range items {
+				req.CompleteWithError(ErrNilBatchHandler)
+			}
+			return
+		}
+
+		if err := b.handler(ctx, items); err != nil {
+			for _, req := range items {
+				req.CompleteWithError(err)
+			}
 		}
 	}(batch, batchPtr)
 }
 
-// drainRemaining flushes any requests still in the queue during shutdown.
+// drainRemaining flushes any requests still in the queue during shutdown,
+// grouping them into batches up to the configured MaxBatchSize.
 func (b *DynamicBatcher) drainRemaining() {
+	cfg := b.snapshotConfig()
+	maxSize := cfg.MaxBatchSize
+	if maxSize <= 0 {
+		maxSize = 16
+	}
+
 	for {
-		req := b.queue.PopNowait()
-		if req == nil {
-			break
-		}
 		batchPtr := b.slicePool.Get().(*[]*Request)
 		batch := (*batchPtr)[:0]
-		batch = append(batch, req)
+
+		for len(batch) < maxSize {
+			req := b.queue.PopNowait()
+			if req == nil {
+				break
+			}
+			batch = append(batch, req)
+		}
+
+		if len(batch) == 0 {
+			*batchPtr = batch[:0]
+			b.slicePool.Put(batchPtr)
+			return
+		}
+
 		b.dispatchBatch(batch, batchPtr)
 	}
 }

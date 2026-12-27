@@ -20,15 +20,15 @@ var (
 
 // StreamChunk represents a streamed token or generation chunk.
 type StreamChunk struct {
-	ID         string        `json:"id"`
-	Content    string        `json:"content"`
-	IsLast     bool          `json:"is_last"`
-	Err        error         `json:"error,omitempty"`
-	TokenIndex int           `json:"token_index"`
-	WorkerID   string        `json:"worker_id,omitempty"`
-	TTFT       time.Duration `json:"ttft,omitempty"`
-	KVCacheHit bool          `json:"kv_cache_hit,omitempty"`
-	TotalTokens int          `json:"total_tokens,omitempty"`
+	ID          string        `json:"id"`
+	Content     string        `json:"content"`
+	IsLast      bool          `json:"is_last"`
+	Err         error         `json:"error,omitempty"`
+	TokenIndex  int           `json:"token_index"`
+	WorkerID    string        `json:"worker_id,omitempty"`
+	TTFT        time.Duration `json:"ttft,omitempty"`
+	KVCacheHit  bool          `json:"kv_cache_hit,omitempty"`
+	TotalTokens int           `json:"total_tokens,omitempty"`
 }
 
 // ChatMessage represents a single message in an OpenAI chat completion payload.
@@ -57,6 +57,84 @@ type Request struct {
 
 	// Heap index for container/heap
 	index int
+
+	// Response channel completion guard. Producers adopting CloseResponse /
+	// CompleteWithError establish single-owner terminal completion.
+	respMu     sync.Mutex
+	respClosed bool
+}
+
+// CloseResponse closes r.ResponseChan at most once. It returns true if this call
+// closed the channel, or false if r or r.ResponseChan is nil or already closed.
+//
+// Ownership contract: callers that adopt CloseResponse or CompleteWithError must
+// not close r.ResponseChan directly or send on it after returning ownership to
+// DynamicBatcher.
+func (r *Request) CloseResponse() bool {
+	if r == nil || r.ResponseChan == nil {
+		return false
+	}
+	r.respMu.Lock()
+	defer r.respMu.Unlock()
+	if r.respClosed {
+		return false
+	}
+	close(r.ResponseChan)
+	r.respClosed = true
+	return true
+}
+
+// CompleteWithError delivers a terminal error chunk (when err != nil) and closes
+// r.ResponseChan at most once. It returns true if this call completed the request,
+// or false if r or r.ResponseChan is nil or already closed.
+//
+// Delivery never blocks indefinitely: if r.Context is already cancelled (best-effort
+// check) or r.ResponseChan is full, the error chunk is skipped and the channel is
+// still closed so waiting clients and shutdown never deadlock.
+//
+// Ownership contract: callers must finish all sends on r.ResponseChan before
+// returning control to DynamicBatcher, and must use CloseResponse or
+// CompleteWithError rather than raw close(r.ResponseChan) whenever a handler
+// may return an error after partial completion.
+func (r *Request) CompleteWithError(err error) bool {
+	if r == nil || r.ResponseChan == nil {
+		return false
+	}
+	r.respMu.Lock()
+	defer r.respMu.Unlock()
+	if r.respClosed {
+		return false
+	}
+
+	closeResponse := func() {
+		close(r.ResponseChan)
+		r.respClosed = true
+	}
+
+	if err == nil {
+		closeResponse()
+		return true
+	}
+
+	// Best-effort cancellation check: cancellation may still race with the select below,
+	// but completion never blocks indefinitely and closes ResponseChan exactly once.
+	if r.Context != nil && r.Context.Err() != nil {
+		closeResponse()
+		return true
+	}
+
+	chunk := StreamChunk{
+		ID:     r.ID,
+		IsLast: true,
+		Err:    err,
+	}
+	select {
+	case r.ResponseChan <- chunk:
+	default:
+		// Do not block completion on a full channel.
+	}
+	closeResponse()
+	return true
 }
 
 // priorityHeap implements container/heap.Interface for Request pointers.
