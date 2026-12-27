@@ -18,6 +18,7 @@ import (
 var (
 	ErrNoAvailableWorkers = errors.New("no healthy inference workers available in cluster")
 	ErrWorkerNotFound     = errors.New("worker not found")
+	ErrNilResponseChan    = errors.New("request response channel is nil")
 )
 
 // ClusterRegistry manages all registered inference backends and background health checks.
@@ -241,8 +242,58 @@ func (c *ClusterRegistry) ExecuteBatch(ctx context.Context, batch []*scheduler.R
 	return nil
 }
 
+// composeExecutionContext derives a per-request context from reqCtx (preserving its
+// values) that is also cancelled if batchCtx is cancelled. Nil contexts normalize
+// to context.Background(). Callers must invoke the returned cleanup function.
+func composeExecutionContext(batchCtx, reqCtx context.Context) (context.Context, func()) {
+	if batchCtx == nil {
+		batchCtx = context.Background()
+	}
+	if reqCtx == nil {
+		reqCtx = context.Background()
+	}
+
+	execCtx, cancel := context.WithCancel(reqCtx)
+	stopBatchWatch := context.AfterFunc(batchCtx, cancel)
+	return execCtx, func() {
+		stopBatchWatch()
+		cancel()
+	}
+}
+
+func waitWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 // ExecuteRequest executes a single request on an assigned worker node.
+// ExecuteRequest is the sole owner of terminal response-channel completion
+// and per-request / per-worker active-count cleanup for the request.
 func (c *ClusterRegistry) ExecuteRequest(ctx context.Context, req *scheduler.Request) {
+	if req == nil {
+		return
+	}
+
+	if req.ResponseChan == nil {
+		if c.metrics != nil {
+			c.metrics.DecActiveRequests(false)
+		}
+		return
+	}
+
+	execCtx, cleanupCtx := composeExecutionContext(ctx, req.Context)
+	defer cleanupCtx()
+
 	startTime := time.Now()
 
 	// Select worker based on prefix hash and strategy
@@ -256,17 +307,28 @@ func (c *ClusterRegistry) ExecuteRequest(ctx context.Context, req *scheduler.Req
 		if c.metrics != nil {
 			c.metrics.DecActiveRequests(false)
 		}
-		req.ResponseChan <- scheduler.StreamChunk{
-			ID:     req.ID,
-			IsLast: true,
-			Err:    err,
-		}
-		close(req.ResponseChan)
+		req.CompleteWithError(err)
 		return
 	}
 
 	req.WorkerID = worker.WorkerID
 	worker.IncActive()
+
+	var execErr error
+	defer func() {
+		latencyMs := float64(time.Since(startTime).Milliseconds())
+		success := execErr == nil
+		worker.DecActive(latencyMs, success)
+		if c.metrics != nil {
+			c.metrics.DecActiveRequests(success)
+		}
+
+		if execErr == nil || errors.Is(execErr, context.Canceled) || errors.Is(execErr, context.DeadlineExceeded) {
+			req.CloseResponse()
+			return
+		}
+		req.CompleteWithError(execErr)
+	}()
 
 	// KV-Cache Affinity Hit Check
 	isKVHit := worker.CheckKVCache(req.PrefixHash)
@@ -284,37 +346,37 @@ func (c *ClusterRegistry) ExecuteRequest(ctx context.Context, req *scheduler.Req
 
 	// If mock worker, simulate realistic LLM token generation
 	if worker.IsMock {
-		c.simulateMockInference(ctx, worker, req, startTime, isKVHit)
+		execErr = c.simulateMockInference(execCtx, worker, req, startTime, isKVHit)
 		return
 	}
 
 	// Otherwise, real HTTP upstream forwarding to vLLM/Ollama
-	c.forwardRealInference(ctx, worker, req, startTime, isKVHit)
+	execErr = c.forwardRealInference(execCtx, worker, req, startTime, isKVHit)
 }
 
 // simulateMockInference simulates high-throughput streaming with KV-cache TTFT acceleration.
+// It never closes req.ResponseChan and never decrements active-request counters;
+// ExecuteRequest owns terminal completion and accounting.
 func (c *ClusterRegistry) simulateMockInference(
 	ctx context.Context,
 	worker *WorkerNode,
 	req *scheduler.Request,
 	startTime time.Time,
 	isKVHit bool,
-) {
-	defer close(req.ResponseChan)
+) error {
+	if req == nil || req.ResponseChan == nil {
+		return ErrNilResponseChan
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	// Simulate failure if worker is tripped or simulated dead
 	if worker.IsSimulatedFailure() || !worker.Breaker.IsAvailable() {
-		worker.DecActive(0, false)
-		if c.metrics != nil {
-			c.metrics.DecActiveRequests(false)
-		}
-		req.ResponseChan <- scheduler.StreamChunk{
-			ID:       req.ID,
-			WorkerID: worker.WorkerID,
-			IsLast:   true,
-			Err:      fmt.Errorf("worker %s circuit breaker open / unavailable", worker.WorkerID),
-		}
-		return
+		return fmt.Errorf("worker %s circuit breaker open / unavailable", worker.WorkerID)
 	}
 
 	// Base TTFT: 15-25ms. If KV cache hit, accelerated to 3-8ms!
@@ -330,14 +392,8 @@ func (c *ClusterRegistry) simulateMockInference(
 		ttftDelay = 2 * time.Millisecond
 	}
 
-	select {
-	case <-ctx.Done():
-		worker.DecActive(float64(time.Since(startTime).Milliseconds()), false)
-		if c.metrics != nil {
-			c.metrics.DecActiveRequests(false)
-		}
-		return
-	case <-time.After(ttftDelay):
+	if err := waitWithContext(ctx, ttftDelay); err != nil {
+		return err
 	}
 
 	ttftDuration := time.Since(startTime)
@@ -358,18 +414,11 @@ func (c *ClusterRegistry) simulateMockInference(
 		maxTokens = len(tokenWords)
 	}
 
-	tokensSent := 0
 	tokenInterval := 10 * time.Millisecond // ~100 tokens/sec
 
 	for i := 0; i < maxTokens; i++ {
-		select {
-		case <-ctx.Done():
-			worker.DecActive(float64(time.Since(startTime).Milliseconds()), false)
-			if c.metrics != nil {
-				c.metrics.DecActiveRequests(false)
-			}
-			return
-		default:
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 
 		isLast := (i == maxTokens-1)
@@ -386,39 +435,32 @@ func (c *ClusterRegistry) simulateMockInference(
 
 		select {
 		case req.ResponseChan <- chunk:
-			tokensSent++
 			if c.metrics != nil {
 				c.metrics.AddTokens(1)
 			}
 		case <-ctx.Done():
-			worker.DecActive(float64(time.Since(startTime).Milliseconds()), false)
-			if c.metrics != nil {
-				c.metrics.DecActiveRequests(false)
-			}
-			return
+			return ctx.Err()
 		}
 
 		if !isLast {
-			time.Sleep(tokenInterval)
+			if err := waitWithContext(ctx, tokenInterval); err != nil {
+				return err
+			}
 		}
 	}
 
-	totalLatency := float64(time.Since(startTime).Milliseconds())
-	worker.DecActive(totalLatency, true)
-	if c.metrics != nil {
-		c.metrics.DecActiveRequests(true)
-	}
+	return nil
 }
 
 // forwardRealInference forwards the request to an external vLLM or Ollama instance.
+// It currently delegates to mock fallback and never closes req.ResponseChan.
 func (c *ClusterRegistry) forwardRealInference(
 	ctx context.Context,
 	worker *WorkerNode,
 	req *scheduler.Request,
 	startTime time.Time,
 	isKVHit bool,
-) {
-	defer close(req.ResponseChan)
+) error {
 	// Fallback to mock behavior if real connection fails or for tests
-	c.simulateMockInference(ctx, worker, req, startTime, isKVHit)
+	return c.simulateMockInference(ctx, worker, req, startTime, isKVHit)
 }
