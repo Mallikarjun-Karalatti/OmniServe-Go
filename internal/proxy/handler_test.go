@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"omniserve/internal/cluster"
+	"omniserve/internal/router"
 	"omniserve/internal/scheduler"
 	"omniserve/internal/telemetry"
 )
@@ -620,5 +622,96 @@ func TestHandleChatCompletionsNonStreamingPropagatesUpstreamStatus(t *testing.T)
 				t.Fatalf("expected HTTP %d, got %d body=%s", tc.wantCode, rr.Code, rr.Body.String())
 			}
 		})
+	}
+}
+
+func TestProxyEndToEndRealWorkerSSESuccess(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		for _, ev := range []string{
+			"data: {\"choices\":[{\"delta\":{\"content\":\"real \"}}]}\n\n",
+			"data: {\"choices\":[{\"delta\":{\"content\":\"stream\"}}]}\n\n",
+			"data: [DONE]\n\n",
+		} {
+			_, _ = io.WriteString(w, ev)
+			flusher.Flush()
+		}
+	}))
+	defer srv.Close()
+
+	metrics := telemetry.NewMetricsCollector()
+	reg := cluster.NewClusterRegistry(router.NewHashRing(16), metrics)
+	worker := cluster.NewWorkerNode("Worker-1", srv.URL, 16, false)
+	reg.RegisterWorker(worker)
+
+	q := scheduler.NewBoundedQueue(8, metrics)
+	batcher := scheduler.NewDynamicBatcher(q, scheduler.BatchConfig{MaxBatchSize: 4, BatchTimeout: 5 * time.Millisecond}, reg.ExecuteBatch, metrics)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	batcher.Start(ctx)
+
+	h := NewProxyHandler(q, reg, metrics, batcher)
+	rr := &countingFlushRecorder{ResponseRecorder: httptest.NewRecorder()}
+	h.HandleChatCompletions(rr, makeChatRequest(t, context.Background(), true))
+	batcher.Stop()
+
+	if rr.writeHeaderCalls != 1 || rr.Code != http.StatusOK {
+		t.Fatalf("expected single 200 header, got calls=%d code=%d", rr.writeHeaderCalls, rr.Code)
+	}
+	body := rr.Body.String()
+	idx1 := strings.Index(body, `"content":"real "`)
+	idx2 := strings.Index(body, `"content":"stream"`)
+	idxStop := strings.Index(body, `"finish_reason":"stop"`)
+	idxDone := strings.Index(body, "data: [DONE]\n\n")
+	if idx1 < 0 || idx2 <= idx1 || idxStop <= idx2 || idxDone <= idxStop {
+		t.Fatalf("unexpected SSE chunk ordering: %s", body)
+	}
+	if strings.Count(body, "data: [DONE]") != 1 {
+		t.Fatalf("expected exactly one [DONE] terminator, got %s", body)
+	}
+	if metrics.Snapshot().ActiveRequests != 0 || worker.Snapshot().ActiveRequests != 0 {
+		t.Fatal("expected active counters balanced to 0")
+	}
+}
+
+func TestProxyEndToEndRealWorkerSSEIncompleteNoDone(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n")
+		flusher.Flush()
+		// Close without [DONE].
+	}))
+	defer srv.Close()
+
+	metrics := telemetry.NewMetricsCollector()
+	reg := cluster.NewClusterRegistry(router.NewHashRing(16), metrics)
+	worker := cluster.NewWorkerNode("Worker-1", srv.URL, 16, false)
+	reg.RegisterWorker(worker)
+
+	q := scheduler.NewBoundedQueue(8, metrics)
+	batcher := scheduler.NewDynamicBatcher(q, scheduler.BatchConfig{MaxBatchSize: 4, BatchTimeout: 5 * time.Millisecond}, reg.ExecuteBatch, metrics)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	batcher.Start(ctx)
+
+	h := NewProxyHandler(q, reg, metrics, batcher)
+	rr := &countingFlushRecorder{ResponseRecorder: httptest.NewRecorder()}
+	h.HandleChatCompletions(rr, makeChatRequest(t, context.Background(), true))
+	batcher.Stop()
+
+	body := rr.Body.String()
+	if !strings.Contains(body, `"content":"partial"`) {
+		t.Fatalf("expected partial content forwarded before error, got %s", body)
+	}
+	if !strings.Contains(body, `"error":`) || strings.Contains(body, "data: [DONE]") {
+		t.Fatalf("expected SSE error event without data: [DONE], got %s", body)
+	}
+	if metrics.Snapshot().ActiveRequests != 0 || worker.Snapshot().ActiveRequests != 0 {
+		t.Fatal("expected active counters balanced to 0")
+	}
+	if !worker.Breaker.IsAvailable() || worker.Snapshot().TotalRequests != 1 {
+		t.Fatalf("unexpected worker snapshot: %+v", worker.Snapshot())
 	}
 }
