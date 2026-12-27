@@ -11,44 +11,44 @@ import (
 
 // Snapshot represents a point-in-time metrics snapshot for telemetry and API endpoints.
 type Snapshot struct {
-	Timestamp            time.Time          `json:"timestamp"`
-	QueueDepth           int64              `json:"queue_depth"`
-	ActiveRequests       int64              `json:"active_requests"`
-	TotalRequests        int64              `json:"total_requests"`
-	SuccessfulRequests   int64              `json:"successful_requests"`
-	DroppedRequests      int64              `json:"dropped_requests"`
-	CurrentQPS           float64            `json:"current_qps"`
-	TokensPerSecond      float64            `json:"tokens_per_second"`
-	TotalTokens          int64              `json:"total_tokens"`
-	MedianTTFTMs         float64            `json:"median_ttft_ms"`
-	P90TTFTMs            float64            `json:"p90_ttft_ms"`
-	P99TTFTMs            float64            `json:"p99_ttft_ms"`
-	AverageTTFTMs        float64            `json:"average_ttft_ms"`
-	TotalBatches         int64              `json:"total_batches"`
-	AverageBatchSize     float64            `json:"average_batch_size"`
-	BatchSizeDist        map[string]int64   `json:"batch_size_distribution"`
-	KVCacheHits          int64              `json:"kv_cache_hits"`
-	KVCacheMisses        int64              `json:"kv_cache_misses"`
-	KVCacheHitRatio      float64            `json:"kv_cache_hit_ratio"`
-	MemoryAllocMB        float64            `json:"memory_alloc_mb"`
-	TotalAllocMB         float64            `json:"total_alloc_mb"`
-	NumGC                uint32             `json:"num_gc"`
-	HeapInuseMB          float64            `json:"heap_inuse_mb"`
-	AllocationsPerReq    uint64             `json:"allocs_per_request"`
-	Workers              []WorkerSnapshot   `json:"workers,omitempty"`
+	Timestamp          time.Time        `json:"timestamp"`
+	QueueDepth         int64            `json:"queue_depth"`
+	ActiveRequests     int64            `json:"active_requests"`
+	TotalRequests      int64            `json:"total_requests"`
+	SuccessfulRequests int64            `json:"successful_requests"`
+	DroppedRequests    int64            `json:"dropped_requests"`
+	CurrentQPS         float64          `json:"current_qps"`
+	TokensPerSecond    float64          `json:"tokens_per_second"`
+	TotalTokens        int64            `json:"total_tokens"`
+	MedianTTFTMs       float64          `json:"median_ttft_ms"`
+	P90TTFTMs          float64          `json:"p90_ttft_ms"`
+	P99TTFTMs          float64          `json:"p99_ttft_ms"`
+	AverageTTFTMs      float64          `json:"average_ttft_ms"`
+	TotalBatches       int64            `json:"total_batches"`
+	AverageBatchSize   float64          `json:"average_batch_size"`
+	BatchSizeDist      map[string]int64 `json:"batch_size_distribution"`
+	KVCacheHits        int64            `json:"kv_cache_hits"`
+	KVCacheMisses      int64            `json:"kv_cache_misses"`
+	KVCacheHitRatio    float64          `json:"kv_cache_hit_ratio"`
+	MemoryAllocMB      float64          `json:"memory_alloc_mb"`
+	TotalAllocMB       float64          `json:"total_alloc_mb"`
+	NumGC              uint32           `json:"num_gc"`
+	HeapInuseMB        float64          `json:"heap_inuse_mb"`
+	AllocationsPerReq  uint64           `json:"allocs_per_request"`
+	Workers            []WorkerSnapshot `json:"workers,omitempty"`
 }
 
 // WorkerSnapshot represents worker-level telemetry.
 type WorkerSnapshot struct {
-	ID              string  `json:"id"`
-	URL             string  `json:"url"`
-	State           string  `json:"state"`
-	ActiveRequests  int64   `json:"active_requests"`
-	TotalRequests   int64   `json:"total_requests"`
-	KVCacheHits     int64   `json:"kv_cache_hits"`
-	KVCacheHitRatio float64 `json:"kv_cache_hit_ratio"`
+	ID               string  `json:"id"`
+	URL              string  `json:"url"`
+	State            string  `json:"state"`
+	ActiveRequests   int64   `json:"active_requests"`
+	TotalRequests    int64   `json:"total_requests"`
+	KVCacheHits      int64   `json:"kv_cache_hits"`
+	KVCacheHitRatio  float64 `json:"kv_cache_hit_ratio"`
 	AverageLatencyMs float64 `json:"average_latency_ms"`
-	CircuitTripped  bool    `json:"circuit_tripped"`
+	CircuitTripped   bool    `json:"circuit_tripped"`
 }
 
 // MetricsCollector tracks real-time performance and load metrics across OmniServe-Go.
@@ -195,7 +195,19 @@ func (m *MetricsCollector) RecordKVCacheHit(hit bool) {
 func (m *MetricsCollector) UpdateRates() {
 	m.rateMu.Lock()
 	defer m.rateMu.Unlock()
+	m.updateRatesLocked()
+}
 
+func (m *MetricsCollector) updateAndReadRates() (float64, float64) {
+	m.rateMu.Lock()
+	defer m.rateMu.Unlock()
+	m.updateRatesLocked()
+	return m.currentQPS, m.currentTokSec
+}
+
+// updateRatesLocked recalculates moving QPS and Token/sec rates.
+// Caller must hold m.rateMu.
+func (m *MetricsCollector) updateRatesLocked() {
 	now := time.Now()
 	elapsed := now.Sub(m.lastTick).Seconds()
 	if elapsed <= 0.05 {
@@ -229,7 +241,7 @@ func (m *MetricsCollector) UpdateRates() {
 
 // Snapshot returns a current view of all collected metrics.
 func (m *MetricsCollector) Snapshot() Snapshot {
-	m.UpdateRates()
+	currentQPS, currentTokSec := m.updateAndReadRates()
 
 	// Memory metrics
 	var memStats runtime.MemStats
@@ -298,8 +310,8 @@ func (m *MetricsCollector) Snapshot() Snapshot {
 		TotalRequests:      totalReq,
 		SuccessfulRequests: atomic.LoadInt64(&m.successfulRequests),
 		DroppedRequests:    atomic.LoadInt64(&m.droppedRequests),
-		CurrentQPS:         math.Round(m.currentQPS*100) / 100,
-		TokensPerSecond:    math.Round(m.currentTokSec*100) / 100,
+		CurrentQPS:         math.Round(currentQPS*100) / 100,
+		TokensPerSecond:    math.Round(currentTokSec*100) / 100,
 		TotalTokens:        atomic.LoadInt64(&m.totalTokens),
 		MedianTTFTMs:       math.Round(median*100) / 100,
 		P90TTFTMs:          math.Round(p90*100) / 100,
