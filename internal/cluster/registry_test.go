@@ -2,7 +2,10 @@ package cluster
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -199,13 +202,55 @@ func TestExecuteRequestSimulatedFailure(t *testing.T) {
 	}
 }
 
-func TestExecuteRequestRealFallbackNoDoubleClose(t *testing.T) {
-	reg, worker, metrics := newTestRegistry(false) // IsMock = false exercises forwardRealInference
+func TestExecuteRequestRealHTTPSuccess(t *testing.T) {
+	var mu sync.Mutex
+	var gotMethod, gotPath, gotContentType string
+	var gotPayload upstreamChatCompletionRequest
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p upstreamChatCompletionRequest
+		if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		gotContentType = r.Header.Get("Content-Type")
+		gotPayload = p
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":    "chatcmpl-upstream-1",
+			"model": p.Model,
+			"choices": []map[string]any{
+				{
+					"index":   0,
+					"message": map[string]string{"role": "assistant", "content": "real reply"},
+				},
+			},
+			"usage": map[string]int{
+				"prompt_tokens":     5,
+				"completion_tokens": 2,
+				"total_tokens":      7,
+			},
+		})
+	}))
+	defer srv.Close()
+
+	metrics := telemetry.NewMetricsCollector()
+	reg := NewClusterRegistry(router.NewHashRing(16), metrics)
+	worker := NewWorkerNode("Worker-1", srv.URL+"/", 64, false)
+	reg.RegisterWorker(worker)
+
 	req := &scheduler.Request{
-		ID:           "real-fallback",
+		ID:           "real-ok",
+		Model:        "llama-3-8b",
+		Messages:     []scheduler.ChatMessage{{Role: "user", Content: "ping"}},
 		ResponseChan: make(chan scheduler.StreamChunk, 4),
 		Context:      context.Background(),
-		MaxTokens:    2,
+		MaxTokens:    64,
+		Temperature:  0.7,
 	}
 	metrics.IncActiveRequests()
 	reg.ExecuteRequest(context.Background(), req)
@@ -214,14 +259,29 @@ func TestExecuteRequestRealFallbackNoDoubleClose(t *testing.T) {
 	for ch := range req.ResponseChan {
 		chunks = append(chunks, ch)
 	}
-	if len(chunks) != 2 || !chunks[1].IsLast || chunks[1].Err != nil {
-		t.Fatalf("unexpected fallback chunks: %+v", chunks)
+	if len(chunks) != 1 || !chunks[0].IsLast || chunks[0].Err != nil || chunks[0].Content != "real reply" {
+		t.Fatalf("unexpected real upstream chunks: %+v", chunks)
+	}
+	if chunks[0].TotalTokens != 2 {
+		t.Fatalf("expected TotalTokens=2 (completion tokens), got %d", chunks[0].TotalTokens)
+	}
+	mu.Lock()
+	method, path, contentType, payload := gotMethod, gotPath, gotContentType, gotPayload
+	mu.Unlock()
+	if method != http.MethodPost || path != "/v1/chat/completions" || contentType != "application/json" {
+		t.Fatalf("unexpected upstream request: method=%s path=%s contentType=%s", method, path, contentType)
+	}
+	if payload.Model != "llama-3-8b" || payload.Stream || payload.MaxTokens != 64 || payload.Temperature != 0.7 {
+		t.Fatalf("unexpected serialized payload: %+v", payload)
+	}
+	if len(payload.Messages) != 1 || payload.Messages[0].Content != "ping" {
+		t.Fatalf("unexpected messages: %+v", payload.Messages)
 	}
 	if ws := worker.Snapshot(); ws.ActiveRequests != 0 || ws.TotalRequests != 1 {
 		t.Fatalf("unexpected worker snapshot: %+v", ws)
 	}
-	if snap := metrics.Snapshot(); snap.ActiveRequests != 0 || snap.SuccessfulRequests != 1 {
-		t.Fatalf("unexpected metrics snapshot: active=%d ok=%d", snap.ActiveRequests, snap.SuccessfulRequests)
+	if snap := metrics.Snapshot(); snap.ActiveRequests != 0 || snap.SuccessfulRequests != 1 || snap.TotalTokens != 2 {
+		t.Fatalf("unexpected metrics snapshot: active=%d ok=%d tokens=%d", snap.ActiveRequests, snap.SuccessfulRequests, snap.TotalTokens)
 	}
 }
 
@@ -933,4 +993,583 @@ func TestClusterHealthChecksParentContextCancel(t *testing.T) {
 	}
 	// Calling Stop again must remain safe.
 	reg.Stop()
+}
+
+type trackingReadCloser struct {
+	io.Reader
+	closes atomic.Int64
+}
+
+func (trc *trackingReadCloser) Close() error {
+	trc.closes.Add(1)
+	return nil
+}
+
+func TestExecuteRequestRealRawPromptPreserved(t *testing.T) {
+	longPrompt := strings.Repeat("a", 400)
+	var mu sync.Mutex
+	var gotPayload upstreamChatCompletionRequest
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p upstreamChatCompletionRequest
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		mu.Lock()
+		gotPayload = p
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]string{"role": "assistant", "content": "ok"}}},
+		})
+	}))
+	defer srv.Close()
+
+	metrics := telemetry.NewMetricsCollector()
+	reg := NewClusterRegistry(router.NewHashRing(16), metrics)
+	reg.RegisterWorker(NewWorkerNode("Worker-1", srv.URL, 16, false))
+
+	req := &scheduler.Request{
+		ID:           "raw-prompt",
+		Prompt:       longPrompt[:256], // truncated prefix
+		RawPrompt:    longPrompt,
+		ResponseChan: make(chan scheduler.StreamChunk, 1),
+		Context:      context.Background(),
+	}
+	metrics.IncActiveRequests()
+	reg.ExecuteRequest(context.Background(), req)
+	for range req.ResponseChan {
+	}
+
+	mu.Lock()
+	payload := gotPayload
+	mu.Unlock()
+	if len(payload.Messages) != 1 || payload.Messages[0].Content != longPrompt {
+		t.Fatalf("expected full raw prompt len=%d, got messages=%+v", len(longPrompt), payload.Messages)
+	}
+}
+
+func TestExecuteRequestRealUpstreamStatusAndBreakerPolicy(t *testing.T) {
+	cases := []struct {
+		status      int
+		body        string
+		wantMsg     string
+		wantFailure bool
+	}{
+		{http.StatusBadRequest, `{"error":{"message":"bad param"}}`, "bad param", false},
+		{http.StatusUnauthorized, `{"error":{"message":"bad key"}}`, "bad key", false},
+		{http.StatusForbidden, `{"error":{"message":"forbidden"}}`, "forbidden", false},
+		{http.StatusNotFound, `{"error":{"message":"model missing"}}`, "model missing", false},
+		{http.StatusUnprocessableEntity, `{"error":{"message":"invalid body"}}`, "invalid body", false},
+		{http.StatusRequestTimeout, `timeout`, "timeout", true},
+		{http.StatusTooManyRequests, `{"error":{"message":"overloaded"}}`, "overloaded", true},
+		{http.StatusInternalServerError, `{"error":{"message":"server boom"}}`, "server boom", true},
+		{http.StatusServiceUnavailable, `plain unavailable`, "plain unavailable", true},
+	}
+
+	for _, tc := range cases {
+		t.Run(fmt.Sprintf("status_%d", tc.status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+
+			metrics := telemetry.NewMetricsCollector()
+			reg := NewClusterRegistry(router.NewHashRing(16), metrics)
+			worker := NewWorkerNode("Worker-1", srv.URL, 16, false)
+			reg.RegisterWorker(worker)
+
+			req := &scheduler.Request{
+				ID:           fmt.Sprintf("status-%d", tc.status),
+				Prompt:       "hi",
+				ResponseChan: make(chan scheduler.StreamChunk, 1),
+				Context:      context.Background(),
+			}
+			metrics.IncActiveRequests()
+			reg.ExecuteRequest(context.Background(), req)
+
+			chunk, ok := <-req.ResponseChan
+			if !ok || !chunk.IsLast || chunk.Err == nil {
+				t.Fatalf("expected terminal error chunk, got ok=%v chunk=%+v", ok, chunk)
+			}
+			if _, ok := <-req.ResponseChan; ok {
+				t.Fatal("expected ResponseChan closed")
+			}
+
+			var upErr *UpstreamError
+			if !errors.As(chunk.Err, &upErr) {
+				t.Fatalf("expected *UpstreamError, got %T: %v", chunk.Err, chunk.Err)
+			}
+			if upErr.StatusCode != tc.status || !strings.Contains(upErr.Message, tc.wantMsg) {
+				t.Fatalf("expected status=%d msg=%q, got %+v", tc.status, tc.wantMsg, upErr)
+			}
+
+			_, failCount, _, _ := breakerSnapshot(worker.Breaker)
+			var wantFails int64
+			if tc.wantFailure {
+				wantFails = 1
+			}
+			if failCount != wantFails {
+				t.Fatalf("status %d: expected breaker failCount=%d, got %d", tc.status, wantFails, failCount)
+			}
+			if ws := worker.Snapshot(); ws.ActiveRequests != 0 {
+				t.Fatalf("expected worker ActiveRequests=0, got %d", ws.ActiveRequests)
+			}
+			if snap := metrics.Snapshot(); snap.ActiveRequests != 0 || snap.SuccessfulRequests != 0 {
+				t.Fatalf("expected global active=0 ok=0, got active=%d ok=%d", snap.ActiveRequests, snap.SuccessfulRequests)
+			}
+		})
+	}
+}
+
+func TestExecuteRequestRealConnectionRefusedAndTransportError(t *testing.T) {
+	t.Run("connection refused", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		url := srv.URL
+		srv.Close() // Guarantees connection refused.
+
+		metrics := telemetry.NewMetricsCollector()
+		reg := NewClusterRegistry(router.NewHashRing(16), metrics)
+		worker := NewWorkerNode("Worker-1", url, 16, false)
+		reg.RegisterWorker(worker)
+
+		req := &scheduler.Request{
+			ID:           "conn-refused",
+			Prompt:       "hi",
+			ResponseChan: make(chan scheduler.StreamChunk, 1),
+			Context:      context.Background(),
+		}
+		metrics.IncActiveRequests()
+		reg.ExecuteRequest(context.Background(), req)
+
+		chunk, ok := <-req.ResponseChan
+		if !ok || chunk.Err == nil {
+			t.Fatalf("expected connection refused error, got ok=%v chunk=%+v", ok, chunk)
+		}
+		if _, failCount, _, _ := breakerSnapshot(worker.Breaker); failCount != 1 {
+			t.Fatalf("expected failCount=1, got %d", failCount)
+		}
+		if metrics.Snapshot().ActiveRequests != 0 || worker.Snapshot().ActiveRequests != 0 {
+			t.Fatal("expected active counters balanced to 0")
+		}
+	})
+
+	t.Run("dns or transport failure", func(t *testing.T) {
+		metrics := telemetry.NewMetricsCollector()
+		reg := NewClusterRegistry(router.NewHashRing(16), metrics)
+		reg.inferenceClient = &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return nil, errors.New("lookup failed: no such host")
+			}),
+		}
+		worker := NewWorkerNode("Worker-1", "http://nonexistent.invalid", 16, false)
+		reg.RegisterWorker(worker)
+
+		req := &scheduler.Request{
+			ID:           "dns-fail",
+			Prompt:       "hi",
+			ResponseChan: make(chan scheduler.StreamChunk, 1),
+			Context:      context.Background(),
+		}
+		metrics.IncActiveRequests()
+		reg.ExecuteRequest(context.Background(), req)
+
+		chunk, ok := <-req.ResponseChan
+		if !ok || chunk.Err == nil || !strings.Contains(chunk.Err.Error(), "no such host") {
+			t.Fatalf("expected transport error, got ok=%v chunk=%+v", ok, chunk)
+		}
+		if _, failCount, _, _ := breakerSnapshot(worker.Breaker); failCount != 1 {
+			t.Fatalf("expected failCount=1, got %d", failCount)
+		}
+		if metrics.Snapshot().ActiveRequests != 0 || worker.Snapshot().ActiveRequests != 0 {
+			t.Fatal("expected active counters balanced to 0")
+		}
+	})
+}
+
+func TestExecuteRequestRealCancellationAndTimeouts(t *testing.T) {
+	t.Run("caller cancellation", func(t *testing.T) {
+		started := make(chan struct{})
+		upstreamCancelled := make(chan struct{})
+
+		metrics := telemetry.NewMetricsCollector()
+		reg := NewClusterRegistry(router.NewHashRing(16), metrics)
+		reg.inferenceClient = &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				close(started)
+				<-req.Context().Done()
+				close(upstreamCancelled)
+				return nil, req.Context().Err()
+			}),
+		}
+		worker := NewWorkerNode("Worker-1", "http://example.invalid", 16, false)
+		reg.RegisterWorker(worker)
+
+		reqCtx, cancel := context.WithCancel(context.Background())
+		req := &scheduler.Request{
+			ID:           "real-cancel",
+			Prompt:       "hi",
+			ResponseChan: make(chan scheduler.StreamChunk, 1),
+			Context:      reqCtx,
+		}
+		metrics.IncActiveRequests()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			reg.ExecuteRequest(context.Background(), req)
+		}()
+
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			cancel()
+			t.Fatal("upstream request never started")
+		}
+		cancel()
+
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("ExecuteRequest did not return after cancellation")
+		}
+		select {
+		case <-upstreamCancelled:
+		case <-time.After(time.Second):
+			t.Fatal("upstream request context was not cancelled")
+		}
+		if ch, ok := <-req.ResponseChan; ok {
+			t.Fatalf("expected closed empty ResponseChan on cancel, got %+v", ch)
+		}
+		if _, failCount, _, _ := breakerSnapshot(worker.Breaker); failCount != 0 {
+			t.Fatalf("expected breaker unchanged on caller cancel, got failCount=%d", failCount)
+		}
+		if metrics.Snapshot().ActiveRequests != 0 || worker.Snapshot().ActiveRequests != 0 {
+			t.Fatal("expected active counters balanced to 0")
+		}
+	})
+
+	t.Run("caller deadline does not trip breaker", func(t *testing.T) {
+		started := make(chan struct{})
+		upstreamCancelled := make(chan struct{})
+
+		metrics := telemetry.NewMetricsCollector()
+		reg := NewClusterRegistry(router.NewHashRing(16), metrics)
+		reg.SetInferenceTimeout(5 * time.Second)
+		reg.inferenceClient = &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				close(started)
+				<-req.Context().Done()
+				close(upstreamCancelled)
+				return nil, req.Context().Err()
+			}),
+		}
+		worker := NewWorkerNode("Worker-1", "http://example.invalid", 16, false)
+		reg.RegisterWorker(worker)
+
+		reqCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(60*time.Millisecond))
+		defer cancel()
+		req := &scheduler.Request{
+			ID:           "caller-deadline",
+			Prompt:       "hi",
+			ResponseChan: make(chan scheduler.StreamChunk, 1),
+			Context:      reqCtx,
+		}
+		metrics.IncActiveRequests()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			reg.ExecuteRequest(context.Background(), req)
+		}()
+
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			cancel()
+			t.Fatal("upstream request never started")
+		}
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("ExecuteRequest did not return on caller deadline")
+		}
+		select {
+		case <-upstreamCancelled:
+		case <-time.After(time.Second):
+			t.Fatal("upstream request context was not cancelled on caller deadline")
+		}
+		if ch, ok := <-req.ResponseChan; ok {
+			t.Fatalf("expected closed empty ResponseChan on caller deadline, got %+v", ch)
+		}
+		if _, failCount, _, _ := breakerSnapshot(worker.Breaker); failCount != 0 {
+			t.Fatalf("expected breaker unchanged on caller deadline, got failCount=%d", failCount)
+		}
+		if metrics.Snapshot().ActiveRequests != 0 || worker.Snapshot().ActiveRequests != 0 {
+			t.Fatal("expected active counters balanced to 0")
+		}
+	})
+
+	t.Run("registry inference timeout counts as backend failure", func(t *testing.T) {
+		started := make(chan struct{})
+
+		metrics := telemetry.NewMetricsCollector()
+		reg := NewClusterRegistry(router.NewHashRing(16), metrics)
+		reg.SetInferenceTimeout(60 * time.Millisecond)
+		reg.inferenceClient = &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				close(started)
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			}),
+		}
+		worker := NewWorkerNode("Worker-1", "http://example.invalid", 16, false)
+		reg.RegisterWorker(worker)
+
+		req := &scheduler.Request{
+			ID:           "real-timeout",
+			Prompt:       "hi",
+			ResponseChan: make(chan scheduler.StreamChunk, 1),
+			Context:      context.Background(),
+		}
+		metrics.IncActiveRequests()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			reg.ExecuteRequest(context.Background(), req)
+		}()
+
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("upstream request never started")
+		}
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("ExecuteRequest did not time out promptly")
+		}
+
+		chunk, ok := <-req.ResponseChan
+		if !ok || !errors.Is(chunk.Err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded error chunk, got ok=%v chunk=%+v", ok, chunk)
+		}
+		if _, failCount, _, _ := breakerSnapshot(worker.Breaker); failCount != 1 {
+			t.Fatalf("expected breaker failCount=1 on registry inference timeout, got %d", failCount)
+		}
+		if metrics.Snapshot().ActiveRequests != 0 || worker.Snapshot().ActiveRequests != 0 {
+			t.Fatal("expected active counters balanced to 0")
+		}
+	})
+}
+
+func TestExecuteRequestRealMalformedOversizedAndBodyClose(t *testing.T) {
+	cases := []struct {
+		name      string
+		status    int
+		body      io.Reader
+		wantErr   error
+		wantFails int64
+	}{
+		{
+			name:      "200 valid closes body",
+			status:    http.StatusOK,
+			body:      strings.NewReader(`{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`),
+			wantErr:   nil,
+			wantFails: 0,
+		},
+		{
+			name:      "400 closes body",
+			status:    http.StatusBadRequest,
+			body:      strings.NewReader(`{"error":{"message":"bad"}}`),
+			wantErr:   &UpstreamError{StatusCode: http.StatusBadRequest},
+			wantFails: 0,
+		},
+		{
+			name:      "oversized 400 preserves status and does not trip breaker",
+			status:    http.StatusBadRequest,
+			body:      strings.NewReader(strings.Repeat("e", maxUpstreamResponseBytes+10)),
+			wantErr:   &UpstreamError{StatusCode: http.StatusBadRequest},
+			wantFails: 0,
+		},
+		{
+			name:      "500 closes body",
+			status:    http.StatusInternalServerError,
+			body:      strings.NewReader(`{"error":{"message":"err"}}`),
+			wantErr:   &UpstreamError{StatusCode: http.StatusInternalServerError},
+			wantFails: 1,
+		},
+		{
+			name:      "malformed JSON closes body",
+			status:    http.StatusOK,
+			body:      strings.NewReader(`{not-json`),
+			wantErr:   ErrMalformedUpstreamResponse,
+			wantFails: 1,
+		},
+		{
+			name:      "empty choices closes body",
+			status:    http.StatusOK,
+			body:      strings.NewReader(`{"choices":[]}`),
+			wantErr:   ErrMalformedUpstreamResponse,
+			wantFails: 1,
+		},
+		{
+			name:      "oversized body closes body",
+			status:    http.StatusOK,
+			body:      strings.NewReader(strings.Repeat("x", maxUpstreamResponseBytes+10)),
+			wantErr:   ErrUpstreamResponseTooLarge,
+			wantFails: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tracker := &trackingReadCloser{Reader: tc.body}
+			metrics := telemetry.NewMetricsCollector()
+			reg := NewClusterRegistry(router.NewHashRing(16), metrics)
+			reg.inferenceClient = &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: tc.status,
+						Header:     make(http.Header),
+						Body:       tracker,
+						Request:    req,
+					}, nil
+				}),
+			}
+			worker := NewWorkerNode("Worker-1", "http://example.invalid", 16, false)
+			reg.RegisterWorker(worker)
+
+			req := &scheduler.Request{
+				ID:           "body-close",
+				Prompt:       "hi",
+				ResponseChan: make(chan scheduler.StreamChunk, 1),
+				Context:      context.Background(),
+			}
+			metrics.IncActiveRequests()
+			reg.ExecuteRequest(context.Background(), req)
+
+			chunk, ok := <-req.ResponseChan
+			if tc.wantErr == nil {
+				if !ok || chunk.Err != nil || !chunk.IsLast {
+					t.Fatalf("expected valid chunk, got ok=%v chunk=%+v", ok, chunk)
+				}
+			} else {
+				if !ok || chunk.Err == nil {
+					t.Fatalf("expected error chunk, got ok=%v chunk=%+v", ok, chunk)
+				}
+				var upErr *UpstreamError
+				if wantUp, isUp := tc.wantErr.(*UpstreamError); isUp {
+					if !errors.As(chunk.Err, &upErr) {
+						t.Fatalf("expected *UpstreamError, got %v", chunk.Err)
+					}
+					if wantUp.StatusCode != 0 && upErr.StatusCode != wantUp.StatusCode {
+						t.Fatalf("expected upstream status %d, got %d (%v)", wantUp.StatusCode, upErr.StatusCode, upErr)
+					}
+				} else if !errors.Is(chunk.Err, tc.wantErr) {
+					t.Fatalf("expected error %v, got %v", tc.wantErr, chunk.Err)
+				}
+			}
+			if got := tracker.closes.Load(); got != 1 {
+				t.Fatalf("expected resp.Body.Close called exactly once, got %d", got)
+			}
+			if _, failCount, _, _ := breakerSnapshot(worker.Breaker); failCount != tc.wantFails {
+				t.Fatalf("expected failCount=%d, got %d", tc.wantFails, failCount)
+			}
+			if metrics.Snapshot().ActiveRequests != 0 || worker.Snapshot().ActiveRequests != 0 {
+				t.Fatal("expected active counters balanced to 0")
+			}
+		})
+	}
+}
+
+func TestExecuteRequestRealStreamingRejectedWithoutMockFallback(t *testing.T) {
+	called := atomic.Bool{}
+	metrics := telemetry.NewMetricsCollector()
+	reg := NewClusterRegistry(router.NewHashRing(16), metrics)
+	reg.inferenceClient = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			called.Store(true)
+			return nil, errors.New("should not be called")
+		}),
+	}
+	worker := NewWorkerNode("Worker-1", "http://example.invalid", 16, false)
+	reg.RegisterWorker(worker)
+
+	req := &scheduler.Request{
+		ID:           "stream-unsupported",
+		Prompt:       "hi",
+		Stream:       true,
+		ResponseChan: make(chan scheduler.StreamChunk, 4),
+		Context:      context.Background(),
+	}
+	metrics.IncActiveRequests()
+	reg.ExecuteRequest(context.Background(), req)
+
+	chunk, ok := <-req.ResponseChan
+	if !ok || !errors.Is(chunk.Err, ErrStreamingNotSupported) {
+		t.Fatalf("expected ErrStreamingNotSupported, got ok=%v chunk=%+v", ok, chunk)
+	}
+	if _, ok := <-req.ResponseChan; ok {
+		t.Fatal("expected ResponseChan closed")
+	}
+	if called.Load() {
+		t.Fatal("did not expect HTTP call when Stream=true in Stage 2.1")
+	}
+	if metrics.Snapshot().ActiveRequests != 0 || worker.Snapshot().ActiveRequests != 0 {
+		t.Fatal("expected active counters balanced to 0")
+	}
+}
+
+func TestExecuteRequestRealConcurrentRequests(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p upstreamChatCompletionRequest
+		if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		reply := "reply:" + p.Messages[0].Content
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]string{"role": "assistant", "content": reply}}},
+			"usage":   map[string]int{"completion_tokens": 1},
+		})
+	}))
+	defer srv.Close()
+
+	metrics := telemetry.NewMetricsCollector()
+	reg := NewClusterRegistry(router.NewHashRing(16), metrics)
+	worker := NewWorkerNode("Worker-1", srv.URL, 64, false)
+	reg.RegisterWorker(worker)
+
+	const n = 16
+	var wg sync.WaitGroup
+	wg.Add(n)
+	for i := 0; i < n; i++ {
+		go func(id int) {
+			defer wg.Done()
+			prompt := fmt.Sprintf("msg-%d", id)
+			req := &scheduler.Request{
+				ID:           fmt.Sprintf("conc-%d", id),
+				Prompt:       prompt,
+				ResponseChan: make(chan scheduler.StreamChunk, 1),
+				Context:      context.Background(),
+			}
+			metrics.IncActiveRequests()
+			reg.ExecuteRequest(context.Background(), req)
+
+			chunk, ok := <-req.ResponseChan
+			if !ok || chunk.Err != nil || chunk.Content != "reply:"+prompt {
+				t.Errorf("req %d unexpected result: ok=%v chunk=%+v", id, ok, chunk)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	if ws := worker.Snapshot(); ws.ActiveRequests != 0 || ws.TotalRequests != n {
+		t.Fatalf("unexpected worker snapshot: %+v", ws)
+	}
+	if snap := metrics.Snapshot(); snap.ActiveRequests != 0 || snap.SuccessfulRequests != n {
+		t.Fatalf("unexpected metrics snapshot: active=%d ok=%d", snap.ActiveRequests, snap.SuccessfulRequests)
+	}
 }

@@ -192,6 +192,7 @@ const (
 	OutcomeSuccess ExecutionOutcome = iota
 	OutcomeFailure
 	OutcomeCancelled
+	OutcomeClientError
 )
 
 // DecActive decrements active requests and updates metrics.
@@ -204,8 +205,9 @@ func (w *WorkerNode) DecActive(latencyMs float64, success bool) {
 }
 
 // DecActiveWithOutcome decrements active requests (never below zero) and updates
-// latency and circuit-breaker state according to outcome. Cancellation and unknown
-// outcomes release the active slot without modifying breaker state or latency.
+// latency and circuit-breaker state according to outcome. Cancellation, client
+// errors, and unknown outcomes release the active slot without modifying breaker
+// state or latency.
 func (w *WorkerNode) DecActiveWithOutcome(latencyMs float64, outcome ExecutionOutcome) {
 	w.decrementActiveFloorZero()
 	switch outcome {
@@ -217,8 +219,8 @@ func (w *WorkerNode) DecActiveWithOutcome(latencyMs float64, outcome ExecutionOu
 		w.mu.Unlock()
 	case OutcomeFailure:
 		w.Breaker.RecordFailure()
-	case OutcomeCancelled:
-		// Release active slot only; cancellation is not a worker failure.
+	case OutcomeCancelled, OutcomeClientError:
+		// Release active slot only; cancellation and client errors are not worker failures.
 	default:
 		// Unknown outcome: release active slot only without affecting breaker or latency.
 	}

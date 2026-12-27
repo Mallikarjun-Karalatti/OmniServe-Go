@@ -142,7 +142,9 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 
 	req := &scheduler.Request{
 		ID:              reqID,
+		Model:           reqPayload.Model,
 		Prompt:          prefix,
+		RawPrompt:       reqPayload.Prompt,
 		Messages:        reqPayload.Messages,
 		PrefixHash:      prefixHash,
 		ResponseChan:    make(chan scheduler.StreamChunk, 64),
@@ -217,6 +219,11 @@ readLoop:
 				break readLoop
 			}
 			if chunk.Err != nil {
+				var upstreamErr *cluster.UpstreamError
+				if errors.As(chunk.Err, &upstreamErr) && upstreamErr.StatusCode >= 400 && upstreamErr.StatusCode <= 599 {
+					http.Error(w, chunk.Err.Error(), upstreamErr.StatusCode)
+					return
+				}
 				http.Error(w, chunk.Err.Error(), http.StatusInternalServerError)
 				return
 			}

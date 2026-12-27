@@ -40,7 +40,9 @@ type ChatMessage struct {
 // Request holds all metadata for an inference job through OmniServe-Go.
 type Request struct {
 	ID                string
+	Model             string
 	Prompt            string
+	RawPrompt         string
 	Messages          []ChatMessage
 	PrefixHash        uint64
 	ResponseChan      chan StreamChunk
