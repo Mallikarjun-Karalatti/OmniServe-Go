@@ -429,6 +429,16 @@ func (c *ClusterRegistry) ExecuteRequest(ctx context.Context, req *scheduler.Req
 	execCtx, cleanupCtx := composeExecutionContext(ctx, req.Context)
 	defer cleanupCtx()
 
+	// Short-circuit expired/cancelled requests before worker selection, active-slot
+	// accounting, or KV-cache mutation.
+	if execCtx.Err() != nil {
+		if c.metrics != nil {
+			c.metrics.DecActiveRequests(false)
+		}
+		req.CloseResponse()
+		return
+	}
+
 	startTime := time.Now()
 
 	// Select worker based on prefix hash and strategy

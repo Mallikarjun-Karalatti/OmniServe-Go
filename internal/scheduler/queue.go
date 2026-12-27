@@ -215,6 +215,12 @@ func (q *BoundedQueue) Push(req *Request) error {
 		return ErrQueueClosed
 	}
 
+	if req != nil && req.Context != nil {
+		if err := req.Context.Err(); err != nil {
+			return err
+		}
+	}
+
 	if q.pq.Len() >= q.capacity {
 		if q.metrics != nil {
 			q.metrics.IncDroppedRequests()

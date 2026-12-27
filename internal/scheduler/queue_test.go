@@ -466,3 +466,39 @@ func TestBoundedQueueCloseWithBufferedNotify(t *testing.T) {
 		t.Fatalf("expected QueueDepth=0, got %d", depth)
 	}
 }
+
+func TestBoundedQueuePushRejectsCancelledAndExpired(t *testing.T) {
+	metrics := telemetry.NewMetricsCollector()
+	q := NewBoundedQueue(1, metrics)
+
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := q.Push(&Request{ID: "pre-cancelled", Context: cancelledCtx}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	expiredCtx, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelExpired()
+	if err := q.Push(&Request{ID: "pre-expired", Context: expiredCtx}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+
+	if q.Len() != 0 {
+		t.Fatalf("expected empty queue, got len=%d", q.Len())
+	}
+	snap := metrics.Snapshot()
+	if snap.QueueDepth != 0 || snap.DroppedRequests != 0 {
+		t.Fatalf("expected QueueDepth=0 DroppedRequests=0, got depth=%d dropped=%d", snap.QueueDepth, snap.DroppedRequests)
+	}
+
+	// Fill queue to capacity; an expired request should still be rejected with DeadlineExceeded (not ErrQueueFull).
+	if err := q.Push(&Request{ID: "live-fill", Context: context.Background()}); err != nil {
+		t.Fatalf("push live-fill failed: %v", err)
+	}
+	if err := q.Push(&Request{ID: "expired-on-full", Context: expiredCtx}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded even on full queue, got %v", err)
+	}
+	if dropped := metrics.Snapshot().DroppedRequests; dropped != 0 {
+		t.Fatalf("expected DroppedRequests=0 for expired rejection, got %d", dropped)
+	}
+}

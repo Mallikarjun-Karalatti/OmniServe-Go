@@ -784,3 +784,151 @@ func TestDynamicBatcherQueueCloseWithBufferedNotifyDrainsAll(t *testing.T) {
 		t.Fatalf("expected %d total processed requests, got %d (batches=%v)", initialCount+extraCount, total, batchSizes)
 	}
 }
+
+func waitQueueEmpty(t *testing.T, q *BoundedQueue) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if q.Len() == 0 {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for queue to drain into batcher, len=%d", q.Len())
+}
+
+func TestDynamicBatcherClampsTimerToEarlierDeadline(t *testing.T) {
+	q := NewBoundedQueue(8, nil)
+	dispatched := make(chan []*Request, 1)
+
+	b := NewDynamicBatcher(q, BatchConfig{MaxBatchSize: 10, BatchTimeout: 10 * time.Second},
+		func(ctx context.Context, batch []*Request) error {
+			cp := make([]*Request, len(batch))
+			copy(cp, batch)
+			dispatched <- cp
+			for _, req := range batch {
+				req.CloseResponse()
+			}
+			return nil
+		}, nil)
+
+	b.Start(context.Background())
+	defer b.Stop()
+
+	// Push first request with no deadline so collection waits on BatchTimeout (10s).
+	r1 := &Request{ID: "no-deadline", ResponseChan: make(chan StreamChunk, 1), Context: context.Background()}
+	if err := q.Push(r1); err != nil {
+		t.Fatalf("push r1 failed: %v", err)
+	}
+	waitQueueEmpty(t, q)
+
+	// Push a second request with a tight 50ms deadline after collection already started.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel2()
+	r2 := &Request{ID: "tight-deadline", ResponseChan: make(chan StreamChunk, 1), Context: ctx2}
+	if err := q.Push(r2); err != nil {
+		t.Fatalf("push r2 failed: %v", err)
+	}
+
+	select {
+	case batch := <-dispatched:
+		if len(batch) != 2 {
+			t.Fatalf("expected batch of 2 requests, got %d", len(batch))
+		}
+	case <-time.After(time.Second):
+		t.Fatal("batcher did not clamp timer to newly arrived earlier deadline")
+	}
+}
+
+func TestDynamicBatcherShortDeadlineDoesNotCancelSibling(t *testing.T) {
+	q := NewBoundedQueue(8, nil)
+	dispatched := make(chan struct{})
+
+	b := NewDynamicBatcher(q, BatchConfig{MaxBatchSize: 10, BatchTimeout: 10 * time.Second},
+		func(ctx context.Context, batch []*Request) error {
+			defer close(dispatched)
+			if ctx.Err() != nil {
+				t.Errorf("batch dispatch context unexpectedly cancelled: %v", ctx.Err())
+			}
+			for _, req := range batch {
+				if req.ID == "short" {
+					// The clamped timer fires right around the deadline; wait briefly
+					// if Go's timer woke a fraction of a millisecond early so we assert
+					// the expired-vs-live sibling behavior deterministically.
+					select {
+					case <-req.Context.Done():
+					case <-time.After(100 * time.Millisecond):
+						t.Errorf("short request context did not expire")
+					}
+				}
+				if req.Context.Err() == nil {
+					req.ResponseChan <- StreamChunk{ID: req.ID, Content: "ok", IsLast: true}
+				}
+				req.CloseResponse()
+			}
+			return nil
+		}, nil)
+
+	b.Start(context.Background())
+	defer b.Stop()
+
+	shortCtx, cancelShort := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancelShort()
+	rShort := &Request{ID: "short", ResponseChan: make(chan StreamChunk, 1), Context: shortCtx}
+	rLive := &Request{ID: "live", ResponseChan: make(chan StreamChunk, 1), Context: context.Background()}
+
+	if err := q.Push(rShort); err != nil {
+		t.Fatalf("push rShort failed: %v", err)
+	}
+	if err := q.Push(rLive); err != nil {
+		t.Fatalf("push rLive failed: %v", err)
+	}
+
+	select {
+	case <-dispatched:
+	case <-time.After(time.Second):
+		t.Fatal("batch did not dispatch promptly on short deadline")
+	}
+
+	if _, ok := <-rShort.ResponseChan; ok {
+		t.Fatal("expected short-deadline request ResponseChan closed")
+	}
+	cLive, ok := <-rLive.ResponseChan
+	if !ok || cLive.Err != nil || cLive.Content != "ok" || !cLive.IsLast {
+		t.Fatalf("expected live sibling to succeed, got ok=%v chunk=%+v", ok, cLive)
+	}
+}
+
+func TestDynamicBatcherExpiredFirstReqDispatchesImmediately(t *testing.T) {
+	q := NewBoundedQueue(8, nil)
+	dispatched := make(chan int, 1)
+
+	b := NewDynamicBatcher(q, BatchConfig{MaxBatchSize: 10, BatchTimeout: 10 * time.Second},
+		func(ctx context.Context, batch []*Request) error {
+			dispatched <- len(batch)
+			for _, req := range batch {
+				req.CloseResponse()
+			}
+			return nil
+		}, nil)
+
+	// Enqueue while live, cancel before batcher starts so runLoop pops an already-expired firstReq.
+	reqCtx, cancel := context.WithCancel(context.Background())
+	req := &Request{ID: "expired-first", ResponseChan: make(chan StreamChunk, 1), Context: reqCtx}
+	if err := q.Push(req); err != nil {
+		t.Fatalf("push failed: %v", err)
+	}
+	cancel()
+
+	b.Start(context.Background())
+	defer b.Stop()
+
+	select {
+	case sz := <-dispatched:
+		if sz != 1 {
+			t.Fatalf("expected batch size 1, got %d", sz)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("batcher did not dispatch already-expired request immediately")
+	}
+}
