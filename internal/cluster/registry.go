@@ -8,9 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand"
 	"mime"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,11 +30,181 @@ const (
 	maxUpstreamErrorBodyBytes = 4 << 10  // 4 KiB
 	maxUpstreamErrMsgBytes    = 512
 	maxSSEEventBytes          = 1 << 20 // 1 MiB per SSE line and accumulated event
+
+	defaultMaxAttempts     = 1
+	maxAllowedAttempts     = 10
+	defaultBaseBackoff     = 20 * time.Millisecond
+	defaultMaxBackoff      = 250 * time.Millisecond
+	defaultMaxRetryRatio   = 0.2
+	defaultMinRetryReserve = 3.0
+	defaultMaxRetryTokens  = 20.0
 )
+
+// RetryPolicy configures bounded, budget-controlled retries for real upstream
+// requests. Retries are opt-in: DefaultRetryPolicy sets MaxAttempts to 1 (disabled).
+//
+// Zero values for MaxRetryRatio or MaxRetryTokens intentionally disable
+// replenishment or the retry budget respectively rather than enabling unlimited
+// retries. Callers enabling retries should start from DefaultRetryPolicy or set
+// MaxRetryTokens explicitly.
+//
+// Duplicate compute caveat: POST /v1/chat/completions may already have started
+// executing on an upstream worker when a transport failure or 408/504 occurs.
+// Retrying can therefore duplicate GPU compute even before any client-visible
+// content is emitted. This policy does not provide exactly-once inference execution.
+type RetryPolicy struct {
+	MaxAttempts     int           // Total attempts including initial (< 1 normalized to 1, > 10 clamped to 10).
+	BaseBackoff     time.Duration // Initial exponential backoff cap (< 0 normalized to 0).
+	MaxBackoff      time.Duration // Maximum backoff cap (< 0 normalized to 0).
+	MaxRetryRatio   float64       // Credits added per logical request (>= 0; 0 disables replenishment).
+	MinRetryReserve float64       // Initial token balance (>= 0, capped by MaxRetryTokens).
+	MaxRetryTokens  float64       // Maximum token balance (>= 0; 0 disables budget entirely).
+	RetryTimeout    bool          // Whether registry inferenceTimeout may be retried (default false).
+}
+
+// DefaultRetryPolicy returns conservative defaults with retries disabled (MaxAttempts=1).
+func DefaultRetryPolicy() RetryPolicy {
+	return RetryPolicy{
+		MaxAttempts:     defaultMaxAttempts,
+		BaseBackoff:     defaultBaseBackoff,
+		MaxBackoff:      defaultMaxBackoff,
+		MaxRetryRatio:   defaultMaxRetryRatio,
+		MinRetryReserve: defaultMinRetryReserve,
+		MaxRetryTokens:  defaultMaxRetryTokens,
+		RetryTimeout:    false,
+	}
+}
+
+func normalizeRetryPolicy(p RetryPolicy) RetryPolicy {
+	if p.MaxAttempts < 1 {
+		p.MaxAttempts = 1
+	} else if p.MaxAttempts > maxAllowedAttempts {
+		p.MaxAttempts = maxAllowedAttempts
+	}
+	if p.BaseBackoff < 0 {
+		p.BaseBackoff = 0
+	}
+	if p.MaxBackoff < 0 {
+		p.MaxBackoff = 0
+	}
+	if p.MaxBackoff == 0 {
+		p.MaxBackoff = p.BaseBackoff
+	} else if p.MaxBackoff < p.BaseBackoff {
+		p.BaseBackoff = p.MaxBackoff
+	}
+	if math.IsNaN(p.MaxRetryRatio) || math.IsInf(p.MaxRetryRatio, 0) || p.MaxRetryRatio < 0 {
+		p.MaxRetryRatio = 0
+	}
+	if math.IsNaN(p.MaxRetryTokens) || math.IsInf(p.MaxRetryTokens, 0) || p.MaxRetryTokens < 0 {
+		p.MaxRetryTokens = 0
+	}
+	if math.IsNaN(p.MinRetryReserve) || math.IsInf(p.MinRetryReserve, 0) || p.MinRetryReserve < 0 {
+		p.MinRetryReserve = 0
+	}
+	if p.MinRetryReserve > p.MaxRetryTokens {
+		p.MinRetryReserve = p.MaxRetryTokens
+	}
+	return p
+}
+
+type retryBudget struct {
+	mu     sync.Mutex
+	tokens float64
+	max    float64
+	ratio  float64
+}
+
+func newRetryBudget(policy RetryPolicy) *retryBudget {
+	return &retryBudget{
+		tokens: policy.MinRetryReserve,
+		max:    policy.MaxRetryTokens,
+		ratio:  policy.MaxRetryRatio,
+	}
+}
+
+func (rb *retryBudget) RecordRequest() {
+	if rb == nil || rb.ratio <= 0 || rb.max <= 0 {
+		return
+	}
+	rb.mu.Lock()
+	rb.tokens += rb.ratio
+	if rb.tokens > rb.max {
+		rb.tokens = rb.max
+	}
+	rb.mu.Unlock()
+}
+
+func (rb *retryBudget) AllowRetry() bool {
+	if rb == nil || rb.max <= 0 {
+		return false
+	}
+	rb.mu.Lock()
+	defer rb.mu.Unlock()
+	if rb.tokens < 1.0 {
+		return false
+	}
+	rb.tokens -= 1.0
+	return true
+}
+
+func isRetryableUpstreamError(err error, retryTimeout bool) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrMalformedUpstreamResponse) ||
+		errors.Is(err, ErrMalformedSSE) ||
+		errors.Is(err, ErrUnexpectedContentType) ||
+		errors.Is(err, ErrUpstreamResponseTooLarge) ||
+		errors.Is(err, ErrNilResponseChan) ||
+		errors.Is(err, ErrNoAvailableWorkers) {
+		return false
+	}
+	var upErr *UpstreamError
+	if errors.As(err, &upErr) {
+		switch upErr.StatusCode {
+		case http.StatusRequestTimeout, // 408
+			http.StatusTooManyRequests,    // 429
+			http.StatusBadGateway,         // 502
+			http.StatusServiceUnavailable, // 503
+			http.StatusGatewayTimeout:     // 504
+			return true
+		default:
+			// Ordinary 4xx and 500 are not retryable.
+			return false
+		}
+	}
+	if errors.Is(err, ErrWorkerUnavailable) {
+		// Selected worker tripped its breaker or was marked unavailable between
+		// worker selection and HTTP dispatch; no request bytes were sent.
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return retryTimeout
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		// Check *url.Error before net.Error because *url.Error implements net.Error;
+		// classify its underlying cause so permanent errors (e.g., TLS cert failures)
+		// are not retried.
+		return isRetryableUpstreamError(urlErr.Err, retryTimeout)
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	return false
+}
 
 var (
 	ErrNoAvailableWorkers        = errors.New("no healthy inference workers available in cluster")
 	ErrWorkerNotFound            = errors.New("worker not found")
+	ErrWorkerUnavailable         = errors.New("circuit breaker open / unavailable")
 	ErrNilResponseChan           = errors.New("request response channel is nil")
 	ErrMalformedUpstreamResponse = errors.New("malformed upstream chat completion response")
 	ErrUpstreamResponseTooLarge  = errors.New("upstream response exceeded maximum allowed size")
@@ -87,6 +260,11 @@ type ClusterRegistry struct {
 	inferenceClient  *http.Client // Inference forwarding (no total Timeout; per-call context timeout).
 	inferenceTimeout atomic.Int64 // Per-request inference timeout in nanoseconds.
 
+	retryMu     sync.RWMutex
+	retryPolicy RetryPolicy
+	retryBudget *retryBudget
+	randFloat64 func() float64 // Optional test hook for deterministic jitter.
+
 	roundRobinIdx uint64
 
 	// Health-check lifecycle fields guarded by healthMu. Never hold healthMu and mu together.
@@ -124,9 +302,60 @@ func NewClusterRegistry(ring *router.HashRing, metrics *telemetry.MetricsCollect
 		healthInterval: 2 * time.Second,
 		healthState:    healthIdle,
 		healthDone:     make(chan struct{}),
+		retryPolicy:    DefaultRetryPolicy(),
+		retryBudget:    newRetryBudget(DefaultRetryPolicy()),
 	}
 	cr.inferenceTimeout.Store(int64(defaultInferenceTimeout))
 	return cr
+}
+
+// SetRetryPolicy replaces the retry policy and resets the retry budget.
+// Invalid values are normalized safely. Never hold retryMu with mu or healthMu.
+func (c *ClusterRegistry) SetRetryPolicy(policy RetryPolicy) {
+	normalized := normalizeRetryPolicy(policy)
+	budget := newRetryBudget(normalized)
+	c.retryMu.Lock()
+	c.retryPolicy = normalized
+	c.retryBudget = budget
+	c.retryMu.Unlock()
+}
+
+func (c *ClusterRegistry) snapshotRetryPolicy() (RetryPolicy, *retryBudget) {
+	c.retryMu.RLock()
+	defer c.retryMu.RUnlock()
+	return c.retryPolicy, c.retryBudget
+}
+
+func (c *ClusterRegistry) computeBackoff(policy RetryPolicy, retryNum int) time.Duration {
+	if policy.BaseBackoff <= 0 || policy.MaxBackoff <= 0 {
+		return 0
+	}
+	capDelay := policy.BaseBackoff
+	for i := 1; i < retryNum; i++ {
+		if capDelay >= policy.MaxBackoff/2 {
+			capDelay = policy.MaxBackoff
+			break
+		}
+		capDelay *= 2
+	}
+	if capDelay > policy.MaxBackoff {
+		capDelay = policy.MaxBackoff
+	}
+
+	c.retryMu.RLock()
+	jitterFn := c.randFloat64
+	c.retryMu.RUnlock()
+	if jitterFn == nil {
+		jitterFn = rand.Float64
+	}
+
+	f := jitterFn()
+	if math.IsNaN(f) || f < 0 {
+		f = 0
+	} else if f > 1 {
+		f = 1
+	}
+	return time.Duration(f * float64(capDelay))
 }
 
 // SetInferenceTimeout configures the per-request timeout used for real upstream
@@ -195,6 +424,10 @@ func (c *ClusterRegistry) Snapshots() []telemetry.WorkerSnapshot {
 
 // SelectWorker selects a worker based on strategy and prefix hash.
 func (c *ClusterRegistry) SelectWorker(prefixHash uint64, strategy string) (*WorkerNode, error) {
+	return c.selectWorkerExcluding(prefixHash, strategy, nil)
+}
+
+func (c *ClusterRegistry) selectWorkerExcluding(prefixHash uint64, strategy string, excluded map[string]struct{}) (*WorkerNode, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
@@ -203,6 +436,9 @@ func (c *ClusterRegistry) SelectWorker(prefixHash uint64, strategy string) (*Wor
 	}
 
 	healthyFilter := func(workerID string) bool {
+		if _, skip := excluded[workerID]; skip {
+			return false
+		}
 		if w, ok := c.workers[workerID]; ok {
 			return w.Breaker.IsAvailable()
 		}
@@ -213,7 +449,7 @@ func (c *ClusterRegistry) SelectWorker(prefixHash uint64, strategy string) (*Wor
 	case "random":
 		healthyWorkers := make([]*WorkerNode, 0, len(c.workerList))
 		for _, w := range c.workerList {
-			if w.Breaker.IsAvailable() {
+			if healthyFilter(w.WorkerID) {
 				healthyWorkers = append(healthyWorkers, w)
 			}
 		}
@@ -225,7 +461,7 @@ func (c *ClusterRegistry) SelectWorker(prefixHash uint64, strategy string) (*Wor
 	case "round-robin":
 		healthyWorkers := make([]*WorkerNode, 0, len(c.workerList))
 		for _, w := range c.workerList {
-			if w.Breaker.IsAvailable() {
+			if healthyFilter(w.WorkerID) {
 				healthyWorkers = append(healthyWorkers, w)
 			}
 		}
@@ -246,6 +482,23 @@ func (c *ClusterRegistry) SelectWorker(prefixHash uint64, strategy string) (*Wor
 		}
 		return w, nil
 	}
+}
+
+// hasAvailableWorkerExcluding reports whether at least one non-excluded worker
+// has an available circuit breaker without advancing round-robin or invoking random selection.
+func (c *ClusterRegistry) hasAvailableWorkerExcluding(excluded map[string]struct{}) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	for _, w := range c.workerList {
+		if _, skip := excluded[w.WorkerID]; skip {
+			continue
+		}
+		if w.Breaker.IsAvailable() {
+			return true
+		}
+	}
+	return false
 }
 
 // StartHealthChecks starts the background health check loop (ping every 2s by default).
@@ -411,9 +664,11 @@ func waitWithContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// ExecuteRequest executes a single request on an assigned worker node.
-// ExecuteRequest is the sole owner of terminal response-channel completion
-// and per-request / per-worker active-count cleanup for the request.
+// ExecuteRequest executes a single logical request on an assigned worker node,
+// performing bounded retries when configured via SetRetryPolicy. ExecuteRequest
+// is the sole owner of terminal response-channel completion and logical-request
+// active-count accounting; worker active slots and breaker outcomes are recorded
+// once per attempt.
 func (c *ClusterRegistry) ExecuteRequest(ctx context.Context, req *scheduler.Request) {
 	if req == nil {
 		return
@@ -429,8 +684,8 @@ func (c *ClusterRegistry) ExecuteRequest(ctx context.Context, req *scheduler.Req
 	execCtx, cleanupCtx := composeExecutionContext(ctx, req.Context)
 	defer cleanupCtx()
 
-	// Short-circuit expired/cancelled requests before worker selection, active-slot
-	// accounting, or KV-cache mutation.
+	// Short-circuit expired/cancelled requests before budget replenishment,
+	// worker selection, active-slot accounting, or KV-cache mutation.
 	if execCtx.Err() != nil {
 		if c.metrics != nil {
 			c.metrics.DecActiveRequests(false)
@@ -439,58 +694,156 @@ func (c *ClusterRegistry) ExecuteRequest(ctx context.Context, req *scheduler.Req
 		return
 	}
 
-	startTime := time.Now()
-
-	// Select worker based on prefix hash and strategy
 	strategy := req.RoutingStrategy
 	if strategy == "" {
 		strategy = "prefix-hash"
 	}
 
-	worker, err := c.SelectWorker(req.PrefixHash, strategy)
-	if err != nil {
+	policy, budget := c.snapshotRetryPolicy()
+	// Replenish retry budget once per logical request, never per attempt.
+	budget.RecordRequest()
+
+	var (
+		terminalErr       error
+		terminalSuccess   bool
+		terminalCancelled bool
+	)
+	defer func() {
+		if terminalSuccess {
+			if c.metrics != nil {
+				c.metrics.DecActiveRequests(true)
+			}
+			req.CloseResponse()
+			return
+		}
+		if terminalCancelled {
+			if c.metrics != nil {
+				c.metrics.DecActiveRequests(false)
+			}
+			req.CloseResponse()
+			return
+		}
 		if c.metrics != nil {
 			c.metrics.DecActiveRequests(false)
 		}
-		req.CompleteWithError(err)
-		return
+		req.CompleteWithError(terminalErr)
+	}()
+
+	var excluded map[string]struct{}
+	var lastErr error
+
+	for attempt := 1; attempt <= policy.MaxAttempts; attempt++ {
+		if execCtx.Err() != nil {
+			terminalCancelled = true
+			return
+		}
+
+		worker, err := c.selectWorkerExcluding(req.PrefixHash, strategy, excluded)
+		if err != nil {
+			if attempt == 1 {
+				terminalErr = err
+			} else {
+				terminalErr = lastErr
+			}
+			return
+		}
+
+		attemptStart := time.Now()
+		emittedChunk := false
+		execErr := c.runAttempt(execCtx, worker, req, attemptStart, &emittedChunk)
+
+		if execErr == nil {
+			terminalSuccess = true
+			return
+		}
+		if execCtx.Err() != nil {
+			terminalCancelled = true
+			return
+		}
+
+		lastErr = execErr
+
+		// Retry eligibility checks (all must hold):
+		// 1. Caller/batch context live (checked above).
+		// 2. Remaining attempt budget available.
+		// 3. Real worker (mock workers are never retried).
+		// 4. No response content chunk already emitted.
+		// 5. Error explicitly retryable (respecting RetryTimeout for registry timeouts).
+		if attempt >= policy.MaxAttempts ||
+			worker.IsMock ||
+			emittedChunk ||
+			!isRetryableUpstreamError(execErr, policy.RetryTimeout) {
+			terminalErr = lastErr
+			return
+		}
+
+		if excluded == nil {
+			excluded = make(map[string]struct{}, policy.MaxAttempts)
+		}
+		excluded[worker.WorkerID] = struct{}{}
+
+		// 6. Another healthy, non-excluded worker must exist before consuming budget or sleeping.
+		// Use a non-mutating check so round-robin/random state is not consumed by preflight.
+		if !c.hasAvailableWorkerExcluding(excluded) {
+			terminalErr = lastErr
+			return
+		}
+
+		// 7. Backoff must fit within remaining caller deadline, and retry budget must allow retry.
+		delay := c.computeBackoff(policy, attempt)
+		if deadline, hasDeadline := execCtx.Deadline(); hasDeadline && time.Until(deadline) <= delay {
+			terminalErr = lastErr
+			return
+		}
+		if !budget.AllowRetry() {
+			terminalErr = lastErr
+			return
+		}
+
+		if err := waitWithContext(execCtx, delay); err != nil {
+			terminalCancelled = true
+			return
+		}
+	}
+}
+
+func (c *ClusterRegistry) runAttempt(
+	execCtx context.Context,
+	worker *WorkerNode,
+	req *scheduler.Request,
+	startTime time.Time,
+	emittedChunk *bool,
+) (execErr error) {
+	// Fast-path TOCTOU guard for real workers: if the worker became unavailable
+	// between selection and dispatch, fail over without bumping active/total
+	// counters, mutating KV cache, or recording a breaker failure.
+	if !worker.IsMock && (worker.IsSimulatedFailure() || !worker.Breaker.IsAvailable()) {
+		return fmt.Errorf("worker %s: %w", worker.WorkerID, ErrWorkerUnavailable)
 	}
 
 	req.WorkerID = worker.WorkerID
 	worker.IncActive()
 
-	var execErr error
 	defer func() {
 		switch {
 		case execErr == nil:
 			latencyMs := float64(time.Since(startTime).Milliseconds())
 			worker.DecActiveWithOutcome(latencyMs, OutcomeSuccess)
-			if c.metrics != nil {
-				c.metrics.DecActiveRequests(true)
-			}
-			req.CloseResponse()
 		case execCtx.Err() != nil:
 			// Caller/batch cancellation or caller deadline.
 			worker.DecActiveWithOutcome(0, OutcomeCancelled)
-			if c.metrics != nil {
-				c.metrics.DecActiveRequests(false)
-			}
-			req.CloseResponse()
+		case !worker.IsMock && errors.Is(execErr, ErrWorkerUnavailable):
+			// Worker became unavailable between the pre-check above and HTTP
+			// dispatch; no request bytes were sent, so release the active slot
+			// without recording a breaker failure or latency.
+			worker.decrementActiveFloorZero()
 		case isClientUpstreamError(execErr):
 			// Ordinary upstream 4xx (excluding 408/429) must not degrade a healthy worker.
 			worker.DecActiveWithOutcome(0, OutcomeClientError)
-			if c.metrics != nil {
-				c.metrics.DecActiveRequests(false)
-			}
-			req.CompleteWithError(execErr)
 		default:
 			// Backend failure: 5xx, 408, 429, transport error, malformed/oversized body,
 			// or registry inference timeout while caller context is still live.
 			worker.DecActiveWithOutcome(0, OutcomeFailure)
-			if c.metrics != nil {
-				c.metrics.DecActiveRequests(false)
-			}
-			req.CompleteWithError(execErr)
 		}
 	}()
 
@@ -508,14 +861,10 @@ func (c *ClusterRegistry) ExecuteRequest(ctx context.Context, req *scheduler.Req
 		}
 	}
 
-	// If mock worker, simulate realistic LLM token generation
 	if worker.IsMock {
-		execErr = c.simulateMockInference(execCtx, worker, req, startTime, isKVHit)
-		return
+		return c.simulateMockInference(execCtx, worker, req, startTime, isKVHit)
 	}
-
-	// Otherwise, real HTTP upstream forwarding to vLLM/Ollama
-	execErr = c.forwardRealInference(execCtx, worker, req, startTime, isKVHit)
+	return c.forwardRealInferenceWithTrack(execCtx, worker, req, startTime, isKVHit, emittedChunk)
 }
 
 // simulateMockInference simulates high-throughput streaming with KV-cache TTFT acceleration.
@@ -540,7 +889,7 @@ func (c *ClusterRegistry) simulateMockInference(
 
 	// Simulate failure if worker is tripped or simulated dead
 	if worker.IsSimulatedFailure() || !worker.Breaker.IsAvailable() {
-		return fmt.Errorf("worker %s circuit breaker open / unavailable", worker.WorkerID)
+		return fmt.Errorf("worker %s: %w", worker.WorkerID, ErrWorkerUnavailable)
 	}
 
 	// Base TTFT: 15-25ms. If KV cache hit, accelerated to 3-8ms!
@@ -770,6 +1119,17 @@ func (c *ClusterRegistry) forwardRealInference(
 	startTime time.Time,
 	isKVHit bool,
 ) error {
+	return c.forwardRealInferenceWithTrack(ctx, worker, req, startTime, isKVHit, nil)
+}
+
+func (c *ClusterRegistry) forwardRealInferenceWithTrack(
+	ctx context.Context,
+	worker *WorkerNode,
+	req *scheduler.Request,
+	startTime time.Time,
+	isKVHit bool,
+	emittedChunk *bool,
+) error {
 	if req == nil || req.ResponseChan == nil {
 		return ErrNilResponseChan
 	}
@@ -780,12 +1140,12 @@ func (c *ClusterRegistry) forwardRealInference(
 		return err
 	}
 	if worker.IsSimulatedFailure() || !worker.Breaker.IsAvailable() {
-		return fmt.Errorf("worker %s circuit breaker open / unavailable", worker.WorkerID)
+		return fmt.Errorf("worker %s: %w", worker.WorkerID, ErrWorkerUnavailable)
 	}
 	if req.Stream {
-		return c.forwardRealStream(ctx, worker, req, startTime, isKVHit)
+		return c.forwardRealStream(ctx, worker, req, startTime, isKVHit, emittedChunk)
 	}
-	return c.forwardRealNonStreaming(ctx, worker, req, startTime, isKVHit)
+	return c.forwardRealNonStreaming(ctx, worker, req, startTime, isKVHit, emittedChunk)
 }
 
 func (c *ClusterRegistry) forwardRealNonStreaming(
@@ -794,6 +1154,7 @@ func (c *ClusterRegistry) forwardRealNonStreaming(
 	req *scheduler.Request,
 	startTime time.Time,
 	isKVHit bool,
+	emittedChunk *bool,
 ) error {
 	callCtx, cancelCall, resp, err := c.doUpstreamRequest(ctx, worker, req, false, "application/json")
 	if err != nil {
@@ -855,6 +1216,9 @@ func (c *ClusterRegistry) forwardRealNonStreaming(
 
 	select {
 	case req.ResponseChan <- chunk:
+		if emittedChunk != nil {
+			*emittedChunk = true
+		}
 		return nil
 	case <-callCtx.Done():
 		return callCtx.Err()
@@ -907,6 +1271,7 @@ func (c *ClusterRegistry) forwardRealStream(
 	req *scheduler.Request,
 	startTime time.Time,
 	isKVHit bool,
+	emittedChunk *bool,
 ) error {
 	callCtx, cancelCall, resp, err := c.doUpstreamRequest(ctx, worker, req, true, "text/event-stream")
 	if err != nil {
@@ -1009,6 +1374,9 @@ func (c *ClusterRegistry) forwardRealStream(
 			}
 			select {
 			case req.ResponseChan <- chunk:
+				if emittedChunk != nil {
+					*emittedChunk = true
+				}
 				if c.metrics != nil {
 					c.metrics.AddTokens(1)
 				}

@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"runtime"
 	"strings"
 	"sync"
@@ -2362,4 +2365,961 @@ func TestExecuteRequestPreExpiredSkipsWorkerSelectionAndCache(t *testing.T) {
 				snap.ActiveRequests, snap.SuccessfulRequests, snap.KVCacheMisses)
 		}
 	})
+}
+
+func TestRetryPolicyNormalization(t *testing.T) {
+	def := DefaultRetryPolicy()
+	if def.MaxAttempts != 1 || def.RetryTimeout || def.MaxRetryTokens != 20 || def.MinRetryReserve != 3 || def.MaxRetryRatio != 0.2 {
+		t.Fatalf("unexpected default RetryPolicy: %+v", def)
+	}
+
+	got := normalizeRetryPolicy(RetryPolicy{
+		MaxAttempts:     0,
+		BaseBackoff:     -10 * time.Millisecond,
+		MaxBackoff:      -5 * time.Millisecond,
+		MaxRetryRatio:   math.NaN(),
+		MinRetryReserve: 10,
+		MaxRetryTokens:  4,
+	})
+	if got.MaxAttempts != 1 || got.BaseBackoff != 0 || got.MaxBackoff != 0 || got.MaxRetryRatio != 0 || got.MaxRetryTokens != 4 || got.MinRetryReserve != 4 {
+		t.Fatalf("unexpected normalized policy: %+v", got)
+	}
+
+	clamped := normalizeRetryPolicy(RetryPolicy{
+		MaxAttempts:     3,
+		BaseBackoff:     50 * time.Millisecond,
+		MaxBackoff:      20 * time.Millisecond,
+		MaxRetryRatio:   math.Inf(1),
+		MinRetryReserve: -1,
+		MaxRetryTokens:  -2,
+	})
+	if clamped.BaseBackoff != 20*time.Millisecond || clamped.MaxBackoff != 20*time.Millisecond || clamped.MaxRetryRatio != 0 || clamped.MinRetryReserve != 0 || clamped.MaxRetryTokens != 0 {
+		t.Fatalf("unexpected clamped policy: %+v", clamped)
+	}
+
+	// Zero ratio disables replenishment; zero max disables retries.
+	zeroBudget := newRetryBudget(normalizeRetryPolicy(RetryPolicy{MaxAttempts: 3}))
+	zeroBudget.RecordRequest()
+	if zeroBudget.AllowRetry() {
+		t.Fatal("expected zero retry budget to deny retries")
+	}
+
+	// Excessively large MaxAttempts must be bounded.
+	huge := normalizeRetryPolicy(RetryPolicy{MaxAttempts: 1_000_000, MaxRetryTokens: 10, MinRetryReserve: 2})
+	if huge.MaxAttempts != maxAllowedAttempts {
+		t.Fatalf("expected huge MaxAttempts clamped to %d, got %d", maxAllowedAttempts, huge.MaxAttempts)
+	}
+	maxInt := normalizeRetryPolicy(RetryPolicy{MaxAttempts: math.MaxInt, MaxRetryTokens: 10, MinRetryReserve: 2})
+	if maxInt.MaxAttempts != maxAllowedAttempts {
+		t.Fatalf("expected math.MaxInt MaxAttempts clamped to %d, got %d", maxAllowedAttempts, maxInt.MaxAttempts)
+	}
+	exact := normalizeRetryPolicy(RetryPolicy{MaxAttempts: maxAllowedAttempts, MaxRetryTokens: 10, MinRetryReserve: 2})
+	if exact.MaxAttempts != maxAllowedAttempts {
+		t.Fatalf("expected MaxAttempts=%d preserved, got %d", maxAllowedAttempts, exact.MaxAttempts)
+	}
+	over := normalizeRetryPolicy(RetryPolicy{MaxAttempts: maxAllowedAttempts + 1, MaxRetryTokens: 10, MinRetryReserve: 2})
+	if over.MaxAttempts != maxAllowedAttempts {
+		t.Fatalf("expected MaxAttempts=%d clamped to %d, got %d", maxAllowedAttempts+1, maxAllowedAttempts, over.MaxAttempts)
+	}
+}
+
+func TestRetryBudgetReplenishmentAndExhaustion(t *testing.T) {
+	rb := newRetryBudget(normalizeRetryPolicy(RetryPolicy{
+		MaxAttempts:     3,
+		MaxRetryRatio:   0.5,
+		MinRetryReserve: 1,
+		MaxRetryTokens:  2,
+	}))
+
+	// Initial reserve = 1 token.
+	if !rb.AllowRetry() {
+		t.Fatal("expected initial reserve retry allowed")
+	}
+	if rb.AllowRetry() {
+		t.Fatal("expected second retry denied with empty budget")
+	}
+
+	// Two logical requests add 0.5 + 0.5 = 1.0 token.
+	rb.RecordRequest()
+	if rb.AllowRetry() {
+		t.Fatal("expected 0.5 token insufficient for retry")
+	}
+	rb.RecordRequest()
+	if !rb.AllowRetry() {
+		t.Fatal("expected 1.0 token sufficient for retry")
+	}
+
+	// Cap at MaxRetryTokens = 2.
+	for i := 0; i < 20; i++ {
+		rb.RecordRequest()
+	}
+	if !rb.AllowRetry() || !rb.AllowRetry() || rb.AllowRetry() {
+		t.Fatal("expected exactly 2 retries from capped budget")
+	}
+
+	// Zero ratio disables replenishment.
+	noReplenish := newRetryBudget(normalizeRetryPolicy(RetryPolicy{
+		MaxAttempts:     3,
+		MaxRetryRatio:   0,
+		MinRetryReserve: 1,
+		MaxRetryTokens:  5,
+	}))
+	noReplenish.RecordRequest()
+	noReplenish.RecordRequest()
+	if !noReplenish.AllowRetry() || noReplenish.AllowRetry() {
+		t.Fatal("expected zero ratio to allow only initial reserve")
+	}
+}
+
+func newTwoWorkerRetryRegistry(t *testing.T, handler1, handler2 http.HandlerFunc, policy RetryPolicy) (*ClusterRegistry, *WorkerNode, *WorkerNode, *telemetry.MetricsCollector) {
+	t.Helper()
+	srv1 := httptest.NewServer(handler1)
+	srv2 := httptest.NewServer(handler2)
+	t.Cleanup(srv1.Close)
+	t.Cleanup(srv2.Close)
+
+	metrics := telemetry.NewMetricsCollector()
+	reg := NewClusterRegistry(router.NewHashRing(16), metrics)
+	reg.SetRetryPolicy(policy)
+	reg.randFloat64 = func() float64 { return 0 } // zero jitter for deterministic fast tests
+
+	w1 := NewWorkerNode("Worker-1", srv1.URL, 16, false)
+	w2 := NewWorkerNode("Worker-2", srv2.URL, 16, false)
+	reg.RegisterWorker(w1)
+	reg.RegisterWorker(w2)
+	return reg, w1, w2, metrics
+}
+
+func okJSONHandler(reply string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]string{"role": "assistant", "content": reply}}},
+			"usage":   map[string]int{"completion_tokens": 1},
+		})
+	}
+}
+
+func statusHandler(code int, body string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(code)
+		_, _ = io.WriteString(w, body)
+	}
+}
+
+func findPrefixForWorker(t *testing.T, reg *ClusterRegistry, wantWorkerID string) uint64 {
+	t.Helper()
+	for i := uint64(1); i < 10000; i++ {
+		w, err := reg.SelectWorker(i, "prefix-hash")
+		if err == nil && w.WorkerID == wantWorkerID {
+			return i
+		}
+	}
+	t.Fatalf("could not find prefix hash selecting %s", wantWorkerID)
+	return 0
+}
+
+func TestExecuteRequestRetryFailoverOnRetryableStatuses(t *testing.T) {
+	statuses := []int{
+		http.StatusRequestTimeout,     // 408
+		http.StatusTooManyRequests,    // 429
+		http.StatusBadGateway,         // 502
+		http.StatusServiceUnavailable, // 503
+		http.StatusGatewayTimeout,     // 504
+	}
+	for _, code := range statuses {
+		t.Run(fmt.Sprintf("status_%d", code), func(t *testing.T) {
+			policy := DefaultRetryPolicy()
+			policy.MaxAttempts = 2
+			policy.BaseBackoff = time.Millisecond
+			policy.MaxBackoff = time.Millisecond
+
+			reg, w1, w2, metrics := newTwoWorkerRetryRegistry(
+				t,
+				statusHandler(code, `{"error":{"message":"transient"}}`),
+				okJSONHandler("failover-ok"),
+				policy,
+			)
+			prefix := findPrefixForWorker(t, reg, w1.WorkerID)
+			req := &scheduler.Request{
+				ID:           fmt.Sprintf("retry-%d", code),
+				PrefixHash:   prefix,
+				Prompt:       "hi",
+				ResponseChan: make(chan scheduler.StreamChunk, 4),
+				Context:      context.Background(),
+			}
+			metrics.IncActiveRequests()
+			reg.ExecuteRequest(context.Background(), req)
+
+			var chunks []scheduler.StreamChunk
+			for ch := range req.ResponseChan {
+				chunks = append(chunks, ch)
+			}
+			if len(chunks) != 1 || chunks[0].Err != nil || chunks[0].Content != "failover-ok" || chunks[0].WorkerID != w2.WorkerID {
+				t.Fatalf("expected failover success on %s, got %+v", w2.WorkerID, chunks)
+			}
+			if _, fails, _, _ := breakerSnapshot(w1.Breaker); fails != 1 {
+				t.Fatalf("expected w1 failCount=1, got %d", fails)
+			}
+			if w1.Snapshot().ActiveRequests != 0 || w2.Snapshot().ActiveRequests != 0 {
+				t.Fatal("expected worker active counts balanced to 0")
+			}
+			if w1.Snapshot().TotalRequests != 1 || w2.Snapshot().TotalRequests != 1 {
+				t.Fatalf("expected 1 attempt on each worker, got w1=%d w2=%d", w1.Snapshot().TotalRequests, w2.Snapshot().TotalRequests)
+			}
+			if snap := metrics.Snapshot(); snap.ActiveRequests != 0 || snap.SuccessfulRequests != 1 {
+				t.Fatalf("expected global active=0 ok=1, got active=%d ok=%d", snap.ActiveRequests, snap.SuccessfulRequests)
+			}
+		})
+	}
+}
+
+func TestExecuteRequestRetryNonRetryableErrorsDoNotRetry(t *testing.T) {
+	cases := []struct {
+		name    string
+		handler http.HandlerFunc
+	}{
+		{"http 500", statusHandler(http.StatusInternalServerError, `{"error":{"message":"bug"}}`)},
+		{"http 400", statusHandler(http.StatusBadRequest, `{"error":{"message":"bad"}}`)},
+		{"malformed json", statusHandler(http.StatusOK, `{bad-json`)},
+		{"oversized body", statusHandler(http.StatusOK, strings.Repeat("x", maxUpstreamResponseBytes+10))},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			policy := DefaultRetryPolicy()
+			policy.MaxAttempts = 3
+			policy.BaseBackoff = time.Millisecond
+			policy.MaxBackoff = time.Millisecond
+
+			reg, w1, w2, metrics := newTwoWorkerRetryRegistry(t, tc.handler, okJSONHandler("should-not-run"), policy)
+			prefix := findPrefixForWorker(t, reg, w1.WorkerID)
+			req := &scheduler.Request{
+				ID:           "no-retry",
+				PrefixHash:   prefix,
+				Prompt:       "hi",
+				ResponseChan: make(chan scheduler.StreamChunk, 4),
+				Context:      context.Background(),
+			}
+			metrics.IncActiveRequests()
+			reg.ExecuteRequest(context.Background(), req)
+
+			chunk, ok := <-req.ResponseChan
+			if !ok || chunk.Err == nil {
+				t.Fatalf("expected error chunk, got ok=%v chunk=%+v", ok, chunk)
+			}
+			if w1.Snapshot().TotalRequests != 1 || w2.Snapshot().TotalRequests != 0 {
+				t.Fatalf("expected no retry, got w1=%d w2=%d", w1.Snapshot().TotalRequests, w2.Snapshot().TotalRequests)
+			}
+			if snap := metrics.Snapshot(); snap.ActiveRequests != 0 || snap.SuccessfulRequests != 0 {
+				t.Fatalf("expected global active=0 ok=0, got active=%d ok=%d", snap.ActiveRequests, snap.SuccessfulRequests)
+			}
+		})
+	}
+}
+
+func TestExecuteRequestRetryExhaustionAndSingleWorker(t *testing.T) {
+	t.Run("stops at MaxAttempts across multiple failing workers", func(t *testing.T) {
+		var attempts atomic.Int64
+		fail503 := func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+		srv1 := httptest.NewServer(http.HandlerFunc(fail503))
+		srv2 := httptest.NewServer(http.HandlerFunc(fail503))
+		srv3 := httptest.NewServer(http.HandlerFunc(fail503))
+		defer srv1.Close()
+		defer srv2.Close()
+		defer srv3.Close()
+
+		metrics := telemetry.NewMetricsCollector()
+		reg := NewClusterRegistry(router.NewHashRing(16), metrics)
+		policy := DefaultRetryPolicy()
+		policy.MaxAttempts = 2
+		policy.BaseBackoff = time.Millisecond
+		policy.MaxBackoff = time.Millisecond
+		reg.SetRetryPolicy(policy)
+		reg.randFloat64 = func() float64 { return 0 }
+
+		reg.RegisterWorker(NewWorkerNode("Worker-1", srv1.URL, 16, false))
+		reg.RegisterWorker(NewWorkerNode("Worker-2", srv2.URL, 16, false))
+		reg.RegisterWorker(NewWorkerNode("Worker-3", srv3.URL, 16, false))
+
+		req := &scheduler.Request{
+			ID:           "exhaust",
+			Prompt:       "hi",
+			ResponseChan: make(chan scheduler.StreamChunk, 4),
+			Context:      context.Background(),
+		}
+		metrics.IncActiveRequests()
+		reg.ExecuteRequest(context.Background(), req)
+
+		chunk, ok := <-req.ResponseChan
+		var upErr *UpstreamError
+		if !ok || !errors.As(chunk.Err, &upErr) || upErr.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 UpstreamError, got ok=%v chunk=%+v", ok, chunk)
+		}
+		if got := attempts.Load(); got != 2 {
+			t.Fatalf("expected exactly 2 attempts, got %d", got)
+		}
+		if snap := metrics.Snapshot(); snap.ActiveRequests != 0 || snap.SuccessfulRequests != 0 {
+			t.Fatalf("expected global active=0 ok=0, got active=%d ok=%d", snap.ActiveRequests, snap.SuccessfulRequests)
+		}
+	})
+
+	t.Run("single worker stops immediately without retrying same worker", func(t *testing.T) {
+		var attempts atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer srv.Close()
+
+		metrics := telemetry.NewMetricsCollector()
+		reg := NewClusterRegistry(router.NewHashRing(16), metrics)
+		policy := DefaultRetryPolicy()
+		policy.MaxAttempts = 3
+		policy.BaseBackoff = time.Millisecond
+		policy.MaxBackoff = time.Millisecond
+		reg.SetRetryPolicy(policy)
+		reg.RegisterWorker(NewWorkerNode("Worker-1", srv.URL, 16, false))
+
+		req := &scheduler.Request{
+			ID:           "single-worker",
+			Prompt:       "hi",
+			ResponseChan: make(chan scheduler.StreamChunk, 4),
+			Context:      context.Background(),
+		}
+		metrics.IncActiveRequests()
+		reg.ExecuteRequest(context.Background(), req)
+
+		chunk, ok := <-req.ResponseChan
+		if !ok || chunk.Err == nil {
+			t.Fatalf("expected error chunk, got ok=%v chunk=%+v", ok, chunk)
+		}
+		if got := attempts.Load(); got != 1 {
+			t.Fatalf("expected single worker attempted only once, got %d", got)
+		}
+		if metrics.Snapshot().ActiveRequests != 0 {
+			t.Fatal("expected ActiveRequests=0")
+		}
+	})
+}
+
+func TestExecuteRequestRetryStreamingRules(t *testing.T) {
+	t.Run("retries 503 before any chunk without duplicate tokens", func(t *testing.T) {
+		policy := DefaultRetryPolicy()
+		policy.MaxAttempts = 2
+		policy.BaseBackoff = time.Millisecond
+		policy.MaxBackoff = time.Millisecond
+
+		reg, w1, w2, metrics := newTwoWorkerRetryRegistry(
+			t,
+			statusHandler(http.StatusServiceUnavailable, "busy"),
+			func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"clean\"}}]}\n\ndata: [DONE]\n\n")
+			},
+			policy,
+		)
+		prefix := findPrefixForWorker(t, reg, w1.WorkerID)
+		req := &scheduler.Request{
+			ID:           "stream-retry-ok",
+			PrefixHash:   prefix,
+			Prompt:       "hi",
+			Stream:       true,
+			ResponseChan: make(chan scheduler.StreamChunk, 8),
+			Context:      context.Background(),
+		}
+		metrics.IncActiveRequests()
+		reg.ExecuteRequest(context.Background(), req)
+
+		var chunks []scheduler.StreamChunk
+		for ch := range req.ResponseChan {
+			chunks = append(chunks, ch)
+		}
+		if len(chunks) != 2 || chunks[0].Content != "clean" || !chunks[1].IsLast || chunks[1].Err != nil {
+			t.Fatalf("expected clean failover stream, got %+v", chunks)
+		}
+		if w1.Snapshot().TotalRequests != 1 || w2.Snapshot().TotalRequests != 1 {
+			t.Fatalf("expected w1=1 w2=1, got w1=%d w2=%d", w1.Snapshot().TotalRequests, w2.Snapshot().TotalRequests)
+		}
+		if snap := metrics.Snapshot(); snap.ActiveRequests != 0 || snap.SuccessfulRequests != 1 {
+			t.Fatalf("expected active=0 ok=1, got active=%d ok=%d", snap.ActiveRequests, snap.SuccessfulRequests)
+		}
+	})
+
+	t.Run("does not retry after content chunk emitted", func(t *testing.T) {
+		policy := DefaultRetryPolicy()
+		policy.MaxAttempts = 2
+		policy.BaseBackoff = time.Millisecond
+		policy.MaxBackoff = time.Millisecond
+
+		reg, w1, w2, metrics := newTwoWorkerRetryRegistry(
+			t,
+			func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"part\"}}]}\n\nevent: error\ndata: {\"error\":{\"message\":\"mid-stream\"}}\n\n")
+			},
+			func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"dup\"}}]}\n\ndata: [DONE]\n\n")
+			},
+			policy,
+		)
+		prefix := findPrefixForWorker(t, reg, w1.WorkerID)
+		req := &scheduler.Request{
+			ID:           "stream-no-replay",
+			PrefixHash:   prefix,
+			Prompt:       "hi",
+			Stream:       true,
+			ResponseChan: make(chan scheduler.StreamChunk, 8),
+			Context:      context.Background(),
+		}
+		metrics.IncActiveRequests()
+		reg.ExecuteRequest(context.Background(), req)
+
+		var chunks []scheduler.StreamChunk
+		for ch := range req.ResponseChan {
+			chunks = append(chunks, ch)
+		}
+		if len(chunks) != 2 || chunks[0].Content != "part" || chunks[1].Err == nil {
+			t.Fatalf("expected partial chunk then error without replay, got %+v", chunks)
+		}
+		if w1.Snapshot().TotalRequests != 1 || w2.Snapshot().TotalRequests != 0 {
+			t.Fatalf("expected no retry after emitted chunk, got w1=%d w2=%d", w1.Snapshot().TotalRequests, w2.Snapshot().TotalRequests)
+		}
+		if snap := metrics.Snapshot(); snap.ActiveRequests != 0 || snap.SuccessfulRequests != 0 {
+			t.Fatalf("expected active=0 ok=0, got active=%d ok=%d", snap.ActiveRequests, snap.SuccessfulRequests)
+		}
+	})
+}
+
+func TestExecuteRequestRetryBackoffDeadlineAndBudget(t *testing.T) {
+	t.Run("skips retry when backoff exceeds remaining deadline", func(t *testing.T) {
+		policy := DefaultRetryPolicy()
+		policy.MaxAttempts = 2
+		policy.BaseBackoff = 200 * time.Millisecond
+		policy.MaxBackoff = 200 * time.Millisecond
+
+		reg, w1, w2, metrics := newTwoWorkerRetryRegistry(t, statusHandler(http.StatusServiceUnavailable, "busy"), okJSONHandler("ok"), policy)
+		reg.randFloat64 = func() float64 { return 1.0 }
+		prefix := findPrefixForWorker(t, reg, w1.WorkerID)
+
+		reqCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		req := &scheduler.Request{
+			ID:           "backoff-deadline",
+			PrefixHash:   prefix,
+			Prompt:       "hi",
+			ResponseChan: make(chan scheduler.StreamChunk, 4),
+			Context:      reqCtx,
+		}
+		metrics.IncActiveRequests()
+		reg.ExecuteRequest(context.Background(), req)
+
+		chunk, ok := <-req.ResponseChan
+		var upErr *UpstreamError
+		if !ok || !errors.As(chunk.Err, &upErr) || upErr.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("expected immediate 503 when backoff exceeds deadline, got ok=%v chunk=%+v", ok, chunk)
+		}
+		if w2.Snapshot().TotalRequests != 0 {
+			t.Fatal("expected w2 not attempted when backoff exceeded remaining deadline")
+		}
+		if metrics.Snapshot().ActiveRequests != 0 {
+			t.Fatal("expected ActiveRequests=0")
+		}
+	})
+
+	t.Run("cancellation during backoff stops promptly without breaker failure on w2", func(t *testing.T) {
+		policy := DefaultRetryPolicy()
+		policy.MaxAttempts = 2
+		policy.BaseBackoff = 500 * time.Millisecond
+		policy.MaxBackoff = 500 * time.Millisecond
+
+		reg, w1, w2, metrics := newTwoWorkerRetryRegistry(t, statusHandler(http.StatusServiceUnavailable, "busy"), okJSONHandler("ok"), policy)
+		reg.randFloat64 = func() float64 { return 1.0 }
+		prefix := findPrefixForWorker(t, reg, w1.WorkerID)
+
+		reqCtx, cancel := context.WithCancel(context.Background())
+		req := &scheduler.Request{
+			ID:           "backoff-cancel",
+			PrefixHash:   prefix,
+			Prompt:       "hi",
+			ResponseChan: make(chan scheduler.StreamChunk, 4),
+			Context:      reqCtx,
+		}
+		metrics.IncActiveRequests()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			reg.ExecuteRequest(context.Background(), req)
+		}()
+
+		// Wait until w1 has returned 503 and ExecuteRequest is sleeping in backoff.
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			if _, fails, _, _ := breakerSnapshot(w1.Breaker); fails == 1 {
+				break
+			}
+			runtime.Gosched()
+		}
+		cancel()
+
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("ExecuteRequest did not stop promptly on cancellation during backoff")
+		}
+		if ch, ok := <-req.ResponseChan; ok {
+			t.Fatalf("expected closed empty ResponseChan on cancel, got %+v", ch)
+		}
+		if w2.Snapshot().TotalRequests != 0 {
+			t.Fatal("expected w2 never called after backoff cancel")
+		}
+		if _, fails, _, _ := breakerSnapshot(w2.Breaker); fails != 0 {
+			t.Fatalf("expected w2 failCount=0, got %d", fails)
+		}
+		if metrics.Snapshot().ActiveRequests != 0 {
+			t.Fatal("expected ActiveRequests=0")
+		}
+	})
+
+	t.Run("retry budget prevents storm when exhausted", func(t *testing.T) {
+		policy := RetryPolicy{
+			MaxAttempts:     2,
+			BaseBackoff:     time.Millisecond,
+			MaxBackoff:      time.Millisecond,
+			MaxRetryRatio:   0,
+			MinRetryReserve: 1,
+			MaxRetryTokens:  1,
+		}
+		reg, w1, w2, metrics := newTwoWorkerRetryRegistry(t, statusHandler(http.StatusServiceUnavailable, "busy"), okJSONHandler("ok"), policy)
+		prefix := findPrefixForWorker(t, reg, w1.WorkerID)
+
+		// First request consumes the single reserve token and succeeds on w2.
+		r1 := &scheduler.Request{ID: "budget-1", PrefixHash: prefix, Prompt: "hi", ResponseChan: make(chan scheduler.StreamChunk, 4), Context: context.Background()}
+		metrics.IncActiveRequests()
+		reg.ExecuteRequest(context.Background(), r1)
+		c1 := <-r1.ResponseChan
+		if c1.Err != nil || c1.Content != "ok" {
+			t.Fatalf("expected first request to succeed via retry, got %+v", c1)
+		}
+
+		// Second request cannot retry because budget is exhausted (ratio=0).
+		r2 := &scheduler.Request{ID: "budget-2", PrefixHash: prefix, Prompt: "hi", ResponseChan: make(chan scheduler.StreamChunk, 4), Context: context.Background()}
+		metrics.IncActiveRequests()
+		reg.ExecuteRequest(context.Background(), r2)
+		c2 := <-r2.ResponseChan
+		if c2.Err == nil {
+			t.Fatalf("expected second request to fail with budget exhausted, got %+v", c2)
+		}
+		if w2.Snapshot().TotalRequests != 1 {
+			t.Fatalf("expected w2 called only once before budget exhaustion, got %d", w2.Snapshot().TotalRequests)
+		}
+		if snap := metrics.Snapshot(); snap.ActiveRequests != 0 || snap.SuccessfulRequests != 1 {
+			t.Fatalf("expected active=0 ok=1, got active=%d ok=%d", snap.ActiveRequests, snap.SuccessfulRequests)
+		}
+	})
+
+	t.Run("RetryTimeout gates registry inference timeout retries", func(t *testing.T) {
+		slow := func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			<-r.Context().Done()
+		}
+
+		pOff := DefaultRetryPolicy()
+		pOff.MaxAttempts = 2
+		pOff.BaseBackoff = time.Millisecond
+		pOff.MaxBackoff = time.Millisecond
+		pOff.RetryTimeout = false
+
+		regOff, w1Off, w2Off, mOff := newTwoWorkerRetryRegistry(t, slow, okJSONHandler("ok"), pOff)
+		regOff.SetInferenceTimeout(50 * time.Millisecond)
+		prefixOff := findPrefixForWorker(t, regOff, w1Off.WorkerID)
+		rOff := &scheduler.Request{ID: "timeout-no-retry", PrefixHash: prefixOff, Prompt: "hi", ResponseChan: make(chan scheduler.StreamChunk, 4), Context: context.Background()}
+		mOff.IncActiveRequests()
+		regOff.ExecuteRequest(context.Background(), rOff)
+		if c := <-rOff.ResponseChan; !errors.Is(c.Err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded without retry, got %+v", c)
+		}
+		if w2Off.Snapshot().TotalRequests != 0 {
+			t.Fatal("expected w2 not called when RetryTimeout=false")
+		}
+
+		pOn := pOff
+		pOn.RetryTimeout = true
+		regOn, w1On, w2On, mOn := newTwoWorkerRetryRegistry(t, slow, okJSONHandler("retried-ok"), pOn)
+		regOn.SetInferenceTimeout(50 * time.Millisecond)
+		prefixOn := findPrefixForWorker(t, regOn, w1On.WorkerID)
+		rOn := &scheduler.Request{ID: "timeout-retry", PrefixHash: prefixOn, Prompt: "hi", ResponseChan: make(chan scheduler.StreamChunk, 4), Context: context.Background()}
+		mOn.IncActiveRequests()
+		regOn.ExecuteRequest(context.Background(), rOn)
+		if c := <-rOn.ResponseChan; c.Err != nil || c.Content != "retried-ok" {
+			t.Fatalf("expected timeout retry success on w2, got %+v", c)
+		}
+		if w2On.Snapshot().TotalRequests != 1 {
+			t.Fatalf("expected w2 called once when RetryTimeout=true, got %d", w2On.Snapshot().TotalRequests)
+		}
+		if mOff.Snapshot().ActiveRequests != 0 || mOn.Snapshot().ActiveRequests != 0 {
+			t.Fatal("expected active counters balanced to 0")
+		}
+	})
+}
+
+func TestExecuteRequestRetryTransportErrorAndConcurrency(t *testing.T) {
+	// Closed server guarantees real net.OpError (connection refused).
+	deadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := deadSrv.URL
+	deadSrv.Close()
+
+	liveSrv := httptest.NewServer(okJSONHandler("live-ok"))
+	defer liveSrv.Close()
+
+	metrics := telemetry.NewMetricsCollector()
+	reg := NewClusterRegistry(router.NewHashRing(16), metrics)
+	policy := DefaultRetryPolicy()
+	policy.MaxAttempts = 2
+	policy.BaseBackoff = time.Millisecond
+	policy.MaxBackoff = time.Millisecond
+	policy.MinRetryReserve = 20
+	policy.MaxRetryTokens = 20
+	reg.SetRetryPolicy(policy)
+	reg.randFloat64 = func() float64 { return 0 }
+
+	wDead := NewWorkerNode("Worker-1", deadURL, 32, false)
+	wLive := NewWorkerNode("Worker-2", liveSrv.URL, 32, false)
+	reg.RegisterWorker(wDead)
+	reg.RegisterWorker(wLive)
+
+	const n = 16
+	var wg sync.WaitGroup
+	wg.Add(n)
+	for i := 0; i < n; i++ {
+		go func(id int) {
+			defer wg.Done()
+			req := &scheduler.Request{
+				ID:           fmt.Sprintf("retry-conc-%d", id),
+				PrefixHash:   uint64(id + 1),
+				Prompt:       "hi",
+				ResponseChan: make(chan scheduler.StreamChunk, 4),
+				Context:      context.Background(),
+			}
+			metrics.IncActiveRequests()
+			reg.ExecuteRequest(context.Background(), req)
+			chunk, ok := <-req.ResponseChan
+			if !ok || chunk.Err != nil || chunk.Content != "live-ok" {
+				t.Errorf("req %d unexpected result: ok=%v chunk=%+v", id, ok, chunk)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	if wDead.Snapshot().ActiveRequests != 0 || wLive.Snapshot().ActiveRequests != 0 {
+		t.Fatal("expected worker active counters balanced to 0")
+	}
+	if snap := metrics.Snapshot(); snap.ActiveRequests != 0 || snap.SuccessfulRequests != n {
+		t.Fatalf("expected active=0 ok=%d, got active=%d ok=%d", n, snap.ActiveRequests, snap.SuccessfulRequests)
+	}
+}
+
+func TestExecuteRequestUnavailableBeforeDispatchDoesNotRecordBreakerFailure(t *testing.T) {
+	t.Run("already open breaker via runAttempt leaves breaker and counters unchanged", func(t *testing.T) {
+		srv := httptest.NewServer(okJSONHandler("should-not-be-called"))
+		defer srv.Close()
+
+		metrics := telemetry.NewMetricsCollector()
+		reg := NewClusterRegistry(router.NewHashRing(16), metrics)
+		w := NewWorkerNode("Worker-1", srv.URL, 32, false)
+		w.Breaker.Trip()
+		stateBefore, failsBefore, _, changedBefore := breakerSnapshot(w.Breaker)
+
+		req := &scheduler.Request{
+			ID:           "open-breaker-runattempt",
+			PrefixHash:   42,
+			Prompt:       "hi",
+			ResponseChan: make(chan scheduler.StreamChunk, 4),
+			Context:      context.Background(),
+		}
+		emitted := false
+		err := reg.runAttempt(context.Background(), w, req, time.Now(), &emitted)
+		if !errors.Is(err, ErrWorkerUnavailable) {
+			t.Fatalf("expected ErrWorkerUnavailable, got %v", err)
+		}
+		if emitted {
+			t.Fatal("expected emitted=false")
+		}
+
+		stateAfter, failsAfter, _, changedAfter := breakerSnapshot(w.Breaker)
+		if stateAfter != stateBefore || failsAfter != failsBefore || !changedAfter.Equal(changedBefore) {
+			t.Fatalf("expected breaker unchanged (%s,%d,%v), got (%s,%d,%v)",
+				stateBefore, failsBefore, changedBefore, stateAfter, failsAfter, changedAfter)
+		}
+		if ws := w.Snapshot(); ws.ActiveRequests != 0 || ws.TotalRequests != 0 {
+			t.Fatalf("expected worker active=0 total=0, got %+v", ws)
+		}
+		if w.CheckKVCache(42) {
+			t.Fatal("expected KV cache untouched when worker unavailable before dispatch")
+		}
+	})
+
+	t.Run("TOCTOU simulated failure on real worker fails over without breaker failure", func(t *testing.T) {
+		policy := DefaultRetryPolicy()
+		policy.MaxAttempts = 2
+		policy.BaseBackoff = time.Millisecond
+		policy.MaxBackoff = time.Millisecond
+
+		reg, w1, w2, metrics := newTwoWorkerRetryRegistry(t, okJSONHandler("from-w1"), okJSONHandler("from-w2"), policy)
+		prefix := findPrefixForWorker(t, reg, w1.WorkerID)
+
+		// Set simulatedFailure directly so w1 remains selectable (breaker still Healthy),
+		// exercising ExecuteRequest -> selectWorkerExcluding -> runAttempt pre-dispatch guard.
+		w1.mu.Lock()
+		w1.simulatedFailure = true
+		w1.mu.Unlock()
+
+		req := &scheduler.Request{
+			ID:           "toctou-failover",
+			PrefixHash:   prefix,
+			Prompt:       "hi",
+			ResponseChan: make(chan scheduler.StreamChunk, 4),
+			Context:      context.Background(),
+		}
+		metrics.IncActiveRequests()
+		reg.ExecuteRequest(context.Background(), req)
+
+		chunk, ok := <-req.ResponseChan
+		if !ok || chunk.Err != nil || chunk.Content != "from-w2" {
+			t.Fatalf("expected failover to w2, got ok=%v chunk=%+v", ok, chunk)
+		}
+		if state, fails, _, _ := breakerSnapshot(w1.Breaker); state != StateHealthy || fails != 0 {
+			t.Fatalf("expected w1 breaker untouched (Healthy, 0), got (%s, %d)", state, fails)
+		}
+		if ws := w1.Snapshot(); ws.ActiveRequests != 0 || ws.TotalRequests != 0 {
+			t.Fatalf("expected w1 active=0 total=0, got %+v", ws)
+		}
+		if ws := w2.Snapshot(); ws.ActiveRequests != 0 || ws.TotalRequests != 1 {
+			t.Fatalf("expected w2 active=0 total=1, got %+v", ws)
+		}
+		if snap := metrics.Snapshot(); snap.ActiveRequests != 0 || snap.SuccessfulRequests != 1 {
+			t.Fatalf("expected global active=0 ok=1, got active=%d ok=%d", snap.ActiveRequests, snap.SuccessfulRequests)
+		}
+	})
+}
+
+func TestExecuteRequestRetryRoundRobinPreflightDoesNotSkip(t *testing.T) {
+	srv1 := httptest.NewServer(okJSONHandler("from-w1"))
+	defer srv1.Close()
+	srv2 := httptest.NewServer(statusHandler(http.StatusServiceUnavailable, "busy"))
+	defer srv2.Close()
+	srv3 := httptest.NewServer(okJSONHandler("from-w3"))
+	defer srv3.Close()
+
+	metrics := telemetry.NewMetricsCollector()
+	reg := NewClusterRegistry(router.NewHashRing(16), metrics)
+	policy := DefaultRetryPolicy()
+	policy.MaxAttempts = 2
+	policy.BaseBackoff = time.Millisecond
+	policy.MaxBackoff = time.Millisecond
+	reg.SetRetryPolicy(policy)
+	reg.randFloat64 = func() float64 { return 0 }
+
+	w1 := NewWorkerNode("Worker-1", srv1.URL, 32, false)
+	w2 := NewWorkerNode("Worker-2", srv2.URL, 32, false)
+	w3 := NewWorkerNode("Worker-3", srv3.URL, 32, false)
+	reg.RegisterWorker(w1)
+	reg.RegisterWorker(w2)
+	reg.RegisterWorker(w3)
+
+	// With roundRobinIdx=0 and [w1,w2,w3]:
+	// Attempt 1 increments idx 0->1 -> picks healthyWorkers[1%3] = w2 (503).
+	// Preflight must NOT increment idx (stays 1).
+	// Attempt 2 increments idx 1->2 -> picks healthy([w1,w3])[2%2] = w1 ("from-w1").
+	// A mutating preflight would have consumed idx=2 and picked w3 instead.
+	req := &scheduler.Request{
+		ID:              "rr-preflight",
+		RoutingStrategy: "round-robin",
+		Prompt:          "hi",
+		ResponseChan:    make(chan scheduler.StreamChunk, 4),
+		Context:         context.Background(),
+	}
+	metrics.IncActiveRequests()
+	reg.ExecuteRequest(context.Background(), req)
+
+	chunk, ok := <-req.ResponseChan
+	if !ok || chunk.Err != nil || chunk.Content != "from-w1" {
+		t.Fatalf("expected failover to w1 without skipping, got ok=%v chunk=%+v", ok, chunk)
+	}
+	if got := atomic.LoadUint64(&reg.roundRobinIdx); got != 2 {
+		t.Fatalf("expected exactly 2 round-robin selections, got %d", got)
+	}
+	if w1.Snapshot().TotalRequests != 1 || w2.Snapshot().TotalRequests != 1 || w3.Snapshot().TotalRequests != 0 {
+		t.Fatalf("unexpected worker request counts: w1=%d w2=%d w3=%d",
+			w1.Snapshot().TotalRequests, w2.Snapshot().TotalRequests, w3.Snapshot().TotalRequests)
+	}
+	if w1.Snapshot().ActiveRequests != 0 || w2.Snapshot().ActiveRequests != 0 || w3.Snapshot().ActiveRequests != 0 {
+		t.Fatal("expected all worker active counters balanced to 0")
+	}
+	if snap := metrics.Snapshot(); snap.ActiveRequests != 0 || snap.SuccessfulRequests != 1 {
+		t.Fatalf("expected global active=0 ok=1, got active=%d ok=%d", snap.ActiveRequests, snap.SuccessfulRequests)
+	}
+}
+
+func TestExecuteRequestConcurrentSetRetryPolicy(t *testing.T) {
+	pEnabled := DefaultRetryPolicy()
+	pEnabled.MaxAttempts = 2
+	pEnabled.BaseBackoff = time.Millisecond
+	pEnabled.MaxBackoff = time.Millisecond
+	pEnabled.MinRetryReserve = 10
+	pEnabled.MaxRetryTokens = 10
+
+	pDisabled := DefaultRetryPolicy()
+	pDisabled.MaxAttempts = 1
+	pDisabled.MaxRetryTokens = 0
+
+	reg, w1, w2, metrics := newTwoWorkerRetryRegistry(t, statusHandler(http.StatusServiceUnavailable, "busy"), okJSONHandler("ok"), pEnabled)
+	// Keep w1 selectable throughout so concurrent readers continuously exercise retry/budget paths.
+	w1.Breaker = NewCircuitBreaker(1000)
+	prefix := findPrefixForWorker(t, reg, w1.WorkerID)
+
+	const readers = 12
+	const iters = 4
+	stopWriters := make(chan struct{})
+	var writerWG sync.WaitGroup
+	writerWG.Add(1)
+	go func() {
+		defer writerWG.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stopWriters:
+				return
+			default:
+			}
+			if i%2 == 0 {
+				reg.SetRetryPolicy(pDisabled)
+			} else {
+				reg.SetRetryPolicy(pEnabled)
+			}
+			runtime.Gosched()
+		}
+	}()
+
+	var wg sync.WaitGroup
+	wg.Add(readers)
+	for i := 0; i < readers; i++ {
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < iters; j++ {
+				req := &scheduler.Request{
+					ID:           fmt.Sprintf("policy-race-%d-%d", id, j),
+					PrefixHash:   prefix,
+					Prompt:       "hi",
+					ResponseChan: make(chan scheduler.StreamChunk, 4),
+					Context:      context.Background(),
+				}
+				metrics.IncActiveRequests()
+				reg.ExecuteRequest(context.Background(), req)
+				chunk, ok := <-req.ResponseChan
+				if !ok {
+					t.Errorf("req %s received closed empty channel", req.ID)
+					continue
+				}
+				if chunk.Err != nil {
+					var upErr *UpstreamError
+					if !errors.As(chunk.Err, &upErr) || upErr.StatusCode != http.StatusServiceUnavailable {
+						t.Errorf("req %s unexpected error: %v", req.ID, chunk.Err)
+					}
+				} else if chunk.Content != "ok" {
+					t.Errorf("req %s unexpected content: %q", req.ID, chunk.Content)
+				}
+				if _, stillOpen := <-req.ResponseChan; stillOpen {
+					t.Errorf("req %s expected ResponseChan closed", req.ID)
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(stopWriters)
+	writerWG.Wait()
+
+	if w1.Snapshot().ActiveRequests != 0 || w2.Snapshot().ActiveRequests != 0 {
+		t.Fatal("expected worker active counters balanced to 0")
+	}
+	if snap := metrics.Snapshot(); snap.ActiveRequests != 0 {
+		t.Fatalf("expected global active=0, got %d", snap.ActiveRequests)
+	}
+}
+
+func TestIsRetryableUpstreamErrorURLError(t *testing.T) {
+	permanent := errors.New("x509: certificate signed by unknown authority")
+	cases := []struct {
+		name         string
+		err          error
+		retryTimeout bool
+		want         bool
+	}{
+		{
+			name:         "url.Error wrapping permanent error is not retryable",
+			err:          &url.Error{Op: "Post", URL: "https://worker/v1/chat/completions", Err: permanent},
+			retryTimeout: false,
+			want:         false,
+		},
+		{
+			name:         "url.Error wrapping permanent error stays non-retryable with RetryTimeout",
+			err:          &url.Error{Op: "Post", URL: "https://worker/v1/chat/completions", Err: permanent},
+			retryTimeout: true,
+			want:         false,
+		},
+		{
+			name:         "url.Error wrapping nil is not retryable",
+			err:          &url.Error{Op: "Post", URL: "https://worker/v1/chat/completions", Err: nil},
+			retryTimeout: true,
+			want:         false,
+		},
+		{
+			name:         "url.Error wrapping context.Canceled is not retryable",
+			err:          &url.Error{Op: "Post", URL: "http://worker/v1/chat/completions", Err: context.Canceled},
+			retryTimeout: true,
+			want:         false,
+		},
+		{
+			name:         "url.Error wrapping DeadlineExceeded respects RetryTimeout=false",
+			err:          &url.Error{Op: "Post", URL: "http://worker/v1/chat/completions", Err: context.DeadlineExceeded},
+			retryTimeout: false,
+			want:         false,
+		},
+		{
+			name:         "url.Error wrapping DeadlineExceeded respects RetryTimeout=true",
+			err:          &url.Error{Op: "Post", URL: "http://worker/v1/chat/completions", Err: context.DeadlineExceeded},
+			retryTimeout: true,
+			want:         true,
+		},
+		{
+			name:         "url.Error wrapping net.OpError is retryable",
+			err:          &url.Error{Op: "Post", URL: "http://worker/v1/chat/completions", Err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}},
+			retryTimeout: false,
+			want:         true,
+		},
+		{
+			name:         "url.Error wrapping io.EOF is retryable",
+			err:          &url.Error{Op: "Post", URL: "http://worker/v1/chat/completions", Err: io.EOF},
+			retryTimeout: false,
+			want:         true,
+		},
+		{
+			name:         "url.Error wrapping io.ErrUnexpectedEOF is retryable",
+			err:          &url.Error{Op: "Post", URL: "http://worker/v1/chat/completions", Err: io.ErrUnexpectedEOF},
+			retryTimeout: false,
+			want:         true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isRetryableUpstreamError(tc.err, tc.retryTimeout); got != tc.want {
+				t.Fatalf("isRetryableUpstreamError(%v, %v) = %v, want %v", tc.err, tc.retryTimeout, got, tc.want)
+			}
+		})
+	}
 }
