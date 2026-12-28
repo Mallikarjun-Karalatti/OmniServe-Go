@@ -596,6 +596,7 @@ func (w *WorkerNode) Snapshot() telemetry.WorkerSnapshot {
 		URL:              w.URL,
 		State:            string(state),
 		ActiveRequests:   atomic.LoadInt64(&w.ActiveRequests),
+		MaxConcurrent:    w.MaxConcurrent,
 		TotalRequests:    totalReq,
 		KVCacheHits:      kvHits,
 		KVCacheHitRatio:  math.Round(kvRatio*1000) / 1000,

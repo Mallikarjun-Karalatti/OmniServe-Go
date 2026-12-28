@@ -1,0 +1,228 @@
+{
+  "title": "OmniServe-Go Gateway Overview",
+  "uid": "omniserve-overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "time": { "from": "now-15m", "to": "now" },
+  "timezone": "browser",
+  "panels": [
+    {
+      "id": 1,
+      "title": "Request Throughput (req/s)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (instance) (rate(omniserve_request_outcomes_total[1m]))",
+          "legendFormat": "{{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Request Outcomes & Error Rate (req/s)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (outcome) (rate(omniserve_request_outcomes_total{outcome!=\"success\"}[1m]))",
+          "legendFormat": "{{outcome}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Request Latency (p50 / p90 / p99)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "fieldConfig": { "defaults": { "unit": "s" } },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(omniserve_request_duration_seconds_bucket[1m])))",
+          "legendFormat": "p50"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.90, sum by (le) (rate(omniserve_request_duration_seconds_bucket[1m])))",
+          "legendFormat": "p90"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(omniserve_request_duration_seconds_bucket[1m])))",
+          "legendFormat": "p99"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "TTFT (p50 / p90 / p99)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "fieldConfig": { "defaults": { "unit": "s" } },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(omniserve_ttft_seconds_bucket[1m])))",
+          "legendFormat": "p50"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.90, sum by (le) (rate(omniserve_ttft_seconds_bucket[1m])))",
+          "legendFormat": "p90"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(omniserve_ttft_seconds_bucket[1m])))",
+          "legendFormat": "p99"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Queue Depth vs Capacity",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "omniserve_queue_depth",
+          "legendFormat": "depth {{instance}}"
+        },
+        {
+          "refId": "B",
+          "expr": "omniserve_queue_capacity",
+          "legendFormat": "capacity {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Batch Size Distribution (batches/s)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (bucket) (rate(omniserve_batch_size_bucket_total[1m]))",
+          "legendFormat": "size {{bucket}}"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Worker Saturation (Active / Max Concurrent)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 24 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "fieldConfig": { "defaults": { "unit": "percentunit", "min": 0, "max": 1 } },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "omniserve_worker_active_requests / clamp_min(omniserve_worker_max_concurrent, 1)",
+          "legendFormat": "{{instance}} {{worker}}"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Worker Health & Draining",
+      "type": "stat",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 24 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "omniserve_worker_state == 1",
+          "legendFormat": "{{instance}} {{worker}} ({{state}})"
+        },
+        {
+          "refId": "B",
+          "expr": "omniserve_worker_draining",
+          "legendFormat": "{{instance}} {{worker}} draining"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Retry Activity & Budget Denials",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 32 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(omniserve_retries_total[1m]))",
+          "legendFormat": "retries/s"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(omniserve_retry_budget_denied_total[1m]))",
+          "legendFormat": "budget denied/s"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(rate(omniserve_upstream_attempts_total[1m]))",
+          "legendFormat": "attempts/s"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "KV-Cache Hit Ratio",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 32 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "fieldConfig": { "defaults": { "unit": "percentunit", "min": 0, "max": 1 } },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(omniserve_kv_cache_hits_total[1m])) / clamp_min(sum(rate(omniserve_kv_cache_hits_total[1m])) + sum(rate(omniserve_kv_cache_misses_total[1m])), 0.0001)",
+          "legendFormat": "cluster hit ratio"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "title": "Membership Applied Revision",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 40 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "omniserve_membership_last_revision",
+          "legendFormat": "{{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "title": "Membership Sync Errors & Epoch Resets",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 40 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (instance) (rate(omniserve_membership_sync_errors_total[1m]))",
+          "legendFormat": "sync errors {{instance}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (instance) (rate(omniserve_membership_epoch_resets_total[1m]))",
+          "legendFormat": "epoch resets {{instance}}"
+        }
+      ]
+    }
+  ]
+}

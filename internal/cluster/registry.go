@@ -893,6 +893,9 @@ func (c *ClusterRegistry) setSyncError(err error) {
 	c.syncMu.Lock()
 	c.syncLastErr = err
 	c.syncMu.Unlock()
+	if err != nil && c.metrics != nil {
+		c.metrics.IncMembershipSyncErrors()
+	}
 }
 
 // ApplyMembershipSnapshot atomically reconciles the registry with a desired
@@ -957,6 +960,12 @@ func (c *ClusterRegistry) ApplyMembershipSnapshotForEpoch(members []MemberRecord
 		c.lastAppliedEpoch = epoch
 	}
 	c.lastAppliedRevision = revision
+	if c.metrics != nil {
+		if epochChanged {
+			c.metrics.IncMembershipEpochResets()
+		}
+		c.metrics.SetMembershipLastRevision(revision)
+	}
 	return nil
 }
 
@@ -1000,6 +1009,9 @@ func (c *ClusterRegistry) ApplyMembershipEvent(ev MembershipEvent) error {
 	}
 
 	c.lastAppliedRevision = ev.Revision
+	if c.metrics != nil {
+		c.metrics.SetMembershipLastRevision(ev.Revision)
+	}
 	return nil
 }
 
@@ -1543,6 +1555,9 @@ func (c *ClusterRegistry) ExecuteRequest(ctx context.Context, req *scheduler.Req
 			return
 		}
 		if !budget.AllowRetry() {
+			if c.metrics != nil {
+				c.metrics.IncRetryBudgetDenied()
+			}
 			terminalErr = lastErr
 			return
 		}
@@ -1550,6 +1565,9 @@ func (c *ClusterRegistry) ExecuteRequest(ctx context.Context, req *scheduler.Req
 		if err := waitWithContext(execCtx, delay); err != nil {
 			terminalCancelled = true
 			return
+		}
+		if c.metrics != nil {
+			c.metrics.IncRetries()
 		}
 	}
 }
@@ -1584,6 +1602,9 @@ func (c *ClusterRegistry) runAttempt(
 	}
 
 	req.WorkerID = worker.WorkerID
+	if c.metrics != nil {
+		c.metrics.IncUpstreamAttempts()
+	}
 
 	defer func() {
 		switch {
