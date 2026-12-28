@@ -1,0 +1,129 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    name: Go (format, vet, race, build, bench smoke)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          # go.mod is pure stdlib with no go.sum file.
+          cache: false
+
+      - name: Check formatting
+        run: |
+          unformatted="$(gofmt -l cmd/ internal/ test/)"
+          if [ -n "$unformatted" ]; then
+            echo "Files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test with race detector
+        run: go test -race -count=1 ./...
+
+      - name: Build all binaries
+        run: make build-all
+
+      - name: Benchmark smoke check
+        run: go test -run=^$ -bench='^Benchmark(HashRingGetWorkerWithFilter|TTFTCollector|PutBufferOversized)$' -benchtime=1x ./test/...
+
+  web:
+    name: Web dashboard build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Build production assets
+        working-directory: web
+        run: npm run build
+
+  docker-smoke:
+    name: Docker Compose & observability smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate Compose configs and Grafana dashboard JSON
+        run: |
+          docker compose config --quiet
+          docker compose --profile observability config --quiet
+          python3 -m json.tool deploy/grafana/dashboards/omniserve.json >/dev/null
+
+      - name: Build and start default stack
+        run: docker compose up --build -d --wait
+
+      - name: Run smoke checks
+        run: ./scripts/smoke.sh
+
+      - name: Start observability profile and verify readiness
+        run: |
+          docker compose --profile observability up -d prometheus grafana
+          ready=0
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:9090/-/ready >/dev/null; then
+              ready=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "FAIL: Prometheus did not become ready at http://127.0.0.1:9090/-/ready" >&2
+            exit 1
+          fi
+          healthy=0
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:3000/api/health >/dev/null; then
+              healthy=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "$healthy" -ne 1 ]; then
+            echo "FAIL: Grafana did not become healthy at http://127.0.0.1:3000/api/health" >&2
+            exit 1
+          fi
+          echo "PASS: Prometheus and Grafana reported ready/healthy."
+
+      - name: Dump Compose status and logs on failure
+        if: failure()
+        run: |
+          docker compose --profile observability ps || true
+          docker compose --profile observability logs --no-color || true
+
+      - name: Tear down Compose stack
+        if: always()
+        run: docker compose --profile observability down -v --remove-orphans

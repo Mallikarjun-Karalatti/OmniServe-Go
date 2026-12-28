@@ -192,6 +192,16 @@ make test      # go test -race -count=1 ./...
 make bench     # go test -v -bench=. -benchmem ./test/...
 ```
 
+### Continuous Integration
+
+GitHub Actions (`.github/workflows/ci.yml`) runs on pull requests and pushes to `main` (and manual `workflow_dispatch`) with `permissions: contents: read` and no repository secrets:
+
+- **`go`**: checks `gofmt`, runs `go vet ./...`, `go test -race -count=1 ./...`, `make build-all`, and a `-benchtime=1x` benchmark smoke check (Go version read from `go.mod`, `cache: false` because `go.mod` is pure stdlib).
+- **`web`**: builds the React/Vite dashboard with Node 22 (`npm ci && npm run build`).
+- **`docker-smoke`**: validates default and `observability` Compose configs plus the Grafana dashboard JSON, boots the Compose stack with healthchecks, runs `./scripts/smoke.sh`, starts Prometheus/Grafana and checks `/-/ready` and `/api/health`, dumps logs on failure, and always tears down with `docker compose --profile observability down -v --remove-orphans`.
+
+Dependabot (`.github/dependabot.yml`) checks `github-actions`, `npm` (`/web`), and `docker` (`/` and `/web`) monthly.
+
 #### Local Gateway Microbenchmarks (Synthetic / Mock Workers)
 
 Measured on **Apple M3 (8 cores, 16 GiB RAM), `darwin/arm64`, Go `1.26.4`** using `-count=5 -benchmem -benchtime=250ms` (medians of 5 runs):
