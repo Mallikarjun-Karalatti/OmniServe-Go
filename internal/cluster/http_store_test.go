@@ -179,6 +179,16 @@ func TestHTTPMembershipServerAndStoreCRUDAuthLimitsAndEncoding(t *testing.T) {
 		t.Fatal("watch channel did not close on cancel")
 	}
 
+	// Ensure the server handler's deferred activeWatchers decrement finishes
+	// before issuing the compaction check under MaxWatchers(1).
+	deadline := time.Now().Add(time.Second)
+	for srvLogic.activeWatchers.Load() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for server activeWatchers to reach 0, got %d", srvLogic.activeWatchers.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
 	// Compaction -> HTTP 410 -> ErrRevisionCompacted.
 	srvLogic.Compact(rev)
 	if _, err := client.Watch(context.Background(), 0); !errors.Is(err, ErrRevisionCompacted) {
