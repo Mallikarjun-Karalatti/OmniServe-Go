@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"omniserve/internal/scheduler"
+	"omniserve/internal/telemetry"
 )
 
 // ErrIncompleteStream is returned when ResponseChan closes before an IsLast chunk arrives.
@@ -65,6 +66,16 @@ func StreamSSEResponse(
 	req *scheduler.Request,
 	modelName string,
 ) error {
+	return streamSSEResponse(w, r, req, modelName, nil)
+}
+
+func streamSSEResponse(
+	w http.ResponseWriter,
+	r *http.Request,
+	req *scheduler.Request,
+	modelName string,
+	metrics *telemetry.MetricsCollector,
+) error {
 	if req == nil || req.ResponseChan == nil {
 		if req != nil && req.CancelFunc != nil {
 			req.CancelFunc()
@@ -87,6 +98,11 @@ func StreamSSEResponse(
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
+	if metrics != nil {
+		metrics.IncActiveStreams()
+		defer metrics.DecActiveStreams()
+	}
+
 	createdTimestamp := time.Now().Unix()
 	firstChunk := true
 
@@ -98,6 +114,9 @@ func StreamSSEResponse(
 			// Client disconnected prematurely — cancel upstream inference!
 			if req.CancelFunc != nil {
 				req.CancelFunc()
+			}
+			if metrics != nil {
+				metrics.RecordStreamError("client_cancelled")
 			}
 			return clientCtx.Err()
 
@@ -112,7 +131,13 @@ func StreamSSEResponse(
 					},
 				}
 				if writeErr := writeSSEError(w, flusher, req, errPayload); writeErr != nil {
+					if metrics != nil {
+						metrics.RecordStreamError("write_failed")
+					}
 					return writeErr
+				}
+				if metrics != nil {
+					metrics.RecordStreamError("incomplete_upstream")
 				}
 				return ErrIncompleteStream
 			}
@@ -126,7 +151,13 @@ func StreamSSEResponse(
 					},
 				}
 				if writeErr := writeSSEError(w, flusher, req, errPayload); writeErr != nil {
+					if metrics != nil {
+						metrics.RecordStreamError("write_failed")
+					}
 					return writeErr
+				}
+				if metrics != nil {
+					metrics.RecordStreamError("upstream_error")
 				}
 				return chunk.Err
 			}
@@ -174,6 +205,9 @@ func StreamSSEResponse(
 					PutBuffer(buf)
 					if req.CancelFunc != nil {
 						req.CancelFunc()
+					}
+					if metrics != nil {
+						metrics.RecordStreamError("write_failed")
 					}
 					return writeErr
 				}

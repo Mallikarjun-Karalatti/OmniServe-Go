@@ -206,6 +206,9 @@ func NewBoundedQueue(capacity int, metrics *telemetry.MetricsCollector) *Bounded
 		metrics:  metrics,
 	}
 	heap.Init(&bq.pq)
+	if metrics != nil {
+		metrics.SetQueueCapacity(capacity)
+	}
 	return bq
 }
 
@@ -272,10 +275,14 @@ func (q *BoundedQueue) Pop(ctx context.Context) (*Request, error) {
 
 		if q.pq.Len() > 0 {
 			item := heap.Pop(&q.pq).(*Request)
-			if q.metrics != nil {
-				q.metrics.DecQueueDepth()
+			m := q.metrics
+			if m != nil {
+				m.DecQueueDepth()
 			}
 			q.mu.Unlock()
+			if m != nil && !item.ArrivalTime.IsZero() {
+				m.ObserveQueueWait(time.Since(item.ArrivalTime))
+			}
 			return item, nil
 		}
 
@@ -310,15 +317,19 @@ func (q *BoundedQueue) Pop(ctx context.Context) (*Request, error) {
 // and returns nil only when the queue is empty.
 func (q *BoundedQueue) PopNowait() *Request {
 	q.mu.Lock()
-	defer q.mu.Unlock()
-
 	if q.pq.Len() == 0 {
+		q.mu.Unlock()
 		return nil
 	}
 
 	item := heap.Pop(&q.pq).(*Request)
-	if q.metrics != nil {
-		q.metrics.DecQueueDepth()
+	m := q.metrics
+	if m != nil {
+		m.DecQueueDepth()
+	}
+	q.mu.Unlock()
+	if m != nil && !item.ArrivalTime.IsZero() {
+		m.ObserveQueueWait(time.Since(item.ArrivalTime))
 	}
 	return item
 }

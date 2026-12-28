@@ -1,0 +1,13 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: omniserve-gateways
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - gateway-1:8081
+          - gateway-2:8082
+        labels:
+          cluster: local-demo

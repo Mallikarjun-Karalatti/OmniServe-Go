@@ -44,6 +44,7 @@ type WorkerSnapshot struct {
 	URL              string  `json:"url"`
 	State            string  `json:"state"`
 	ActiveRequests   int64   `json:"active_requests"`
+	MaxConcurrent    int64   `json:"max_concurrent"`
 	TotalRequests    int64   `json:"total_requests"`
 	KVCacheHits      int64   `json:"kv_cache_hits"`
 	KVCacheHitRatio  float64 `json:"kv_cache_hit_ratio"`
@@ -57,20 +58,39 @@ type MetricsCollector struct {
 	// Gauges
 	queueDepth     int64
 	activeRequests int64
+	queueCapacity  atomic.Int64
+	activeStreams  atomic.Int64
 
 	// Counters
-	totalRequests      int64
-	successfulRequests int64
-	droppedRequests    int64
-	totalTokens        int64
-	totalBatches       int64
-	totalBatchedItems  int64
-	kvCacheHits        int64
-	kvCacheMisses      int64
+	totalRequests          int64
+	successfulRequests     int64
+	droppedRequests        int64
+	totalTokens            int64
+	totalBatches           int64
+	totalBatchedItems      int64
+	kvCacheHits            int64
+	kvCacheMisses          int64
+	upstreamAttempts       atomic.Int64
+	retriesTotal           atomic.Int64
+	retryBudgetDenied      atomic.Int64
+	membershipLastRevision atomic.Uint64
+	membershipSyncErrors   atomic.Int64
+	membershipEpochResets  atomic.Int64
+
+	// Outcome and streaming error counters for Prometheus exposition
+	outcomesMu     sync.RWMutex
+	outcomes       map[string]int64
+	streamErrorsMu sync.RWMutex
+	streamErrors   map[string]int64
 
 	// Batch distribution counters
 	batchDistMu sync.RWMutex
 	batchSizes  map[string]int64
+
+	// Cumulative histograms for Prometheus exposition
+	requestDuration *Histogram
+	ttftHist        *Histogram
+	queueWait       *Histogram
 
 	// TTFT sliding window reservoir
 	ttftMu      sync.RWMutex
@@ -100,8 +120,13 @@ func NewMetricsCollector() *MetricsCollector {
 			"16-31": 0,
 			"32+":   0,
 		},
-		lastTick:    time.Now(),
-		ttftSamples: make([]float64, 0, 1000),
+		outcomes:        make(map[string]int64),
+		streamErrors:    make(map[string]int64),
+		requestDuration: NewHistogram(requestDurationBuckets),
+		ttftHist:        NewHistogram(ttftBuckets),
+		queueWait:       NewHistogram(queueWaitBuckets),
+		lastTick:        time.Now(),
+		ttftSamples:     make([]float64, 0, 1000),
 	}
 	runtime.ReadMemStats(&mc.startMemStats)
 	return mc
@@ -147,9 +172,88 @@ func (m *MetricsCollector) AddTokens(n int64) {
 	atomic.AddInt64(&m.totalTokens, n)
 }
 
+// SetQueueCapacity records the configured maximum queue capacity.
+func (m *MetricsCollector) SetQueueCapacity(capacity int) {
+	if capacity < 0 {
+		capacity = 0
+	}
+	m.queueCapacity.Store(int64(capacity))
+}
+
+// ObserveQueueWait records how long a request waited in the bounded queue.
+func (m *MetricsCollector) ObserveQueueWait(duration time.Duration) {
+	m.queueWait.Observe(duration.Seconds())
+}
+
+// ObserveRequestDuration records end-to-end HTTP request latency.
+func (m *MetricsCollector) ObserveRequestDuration(duration time.Duration) {
+	m.requestDuration.Observe(duration.Seconds())
+}
+
+// RecordRequestOutcome increments the counter for a terminal request outcome.
+func (m *MetricsCollector) RecordRequestOutcome(outcome string) {
+	if outcome == "" {
+		return
+	}
+	m.outcomesMu.Lock()
+	m.outcomes[outcome]++
+	m.outcomesMu.Unlock()
+}
+
+// IncActiveStreams increments the active SSE stream gauge.
+func (m *MetricsCollector) IncActiveStreams() {
+	m.activeStreams.Add(1)
+}
+
+// DecActiveStreams decrements the active SSE stream gauge.
+func (m *MetricsCollector) DecActiveStreams() {
+	m.activeStreams.Add(-1)
+}
+
+// RecordStreamError increments the counter for a streaming error reason.
+func (m *MetricsCollector) RecordStreamError(reason string) {
+	if reason == "" {
+		return
+	}
+	m.streamErrorsMu.Lock()
+	m.streamErrors[reason]++
+	m.streamErrorsMu.Unlock()
+}
+
+// IncUpstreamAttempts increments the total worker attempt counter.
+func (m *MetricsCollector) IncUpstreamAttempts() {
+	m.upstreamAttempts.Add(1)
+}
+
+// IncRetries increments the total retry attempt counter.
+func (m *MetricsCollector) IncRetries() {
+	m.retriesTotal.Add(1)
+}
+
+// IncRetryBudgetDenied increments the counter for retries blocked by retry budget.
+func (m *MetricsCollector) IncRetryBudgetDenied() {
+	m.retryBudgetDenied.Add(1)
+}
+
+// SetMembershipLastRevision records the latest applied membership revision.
+func (m *MetricsCollector) SetMembershipLastRevision(rev uint64) {
+	m.membershipLastRevision.Store(rev)
+}
+
+// IncMembershipSyncErrors increments the membership sync error counter.
+func (m *MetricsCollector) IncMembershipSyncErrors() {
+	m.membershipSyncErrors.Add(1)
+}
+
+// IncMembershipEpochResets increments the membership epoch reset counter.
+func (m *MetricsCollector) IncMembershipEpochResets() {
+	m.membershipEpochResets.Add(1)
+}
+
 // RecordTTFT records a Time-To-First-Token measurement in milliseconds.
 func (m *MetricsCollector) RecordTTFT(duration time.Duration) {
 	ms := float64(duration.Microseconds()) / 1000.0
+	m.ttftHist.Observe(duration.Seconds())
 	m.ttftMu.Lock()
 	if len(m.ttftSamples) >= m.maxSamples {
 		// overwrite earliest
@@ -228,7 +332,7 @@ func (m *MetricsCollector) updateRatesLocked() {
 		tokDelta = 0
 	}
 
-	// Exponential moving average smoothing: 70% current, 30% new
+	// Exponential moving average smoothing: 60% current, 40% new
 	instantQPS := float64(reqDelta) / elapsed
 	instantTok := float64(tokDelta) / elapsed
 

@@ -257,6 +257,7 @@ func (p *ProxyHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/workers", p.HandleWorkers)
 	mux.HandleFunc("/api/v1/workers/toggle-failure", p.HandleToggleWorkerFailure)
 	mux.HandleFunc("/api/v1/config/batcher", p.HandleBatcherConfig)
+	mux.HandleFunc("/metrics", p.HandlePrometheusMetrics)
 	mux.HandleFunc("/health", p.HandleHealth)
 }
 
@@ -271,14 +272,27 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	reqStart := time.Now()
+	outcome := ""
+	defer func() {
+		if p.metrics != nil {
+			p.metrics.ObserveRequestDuration(time.Since(reqStart))
+			if outcome != "" {
+				p.metrics.RecordRequestOutcome(outcome)
+			}
+		}
+	}()
+
 	var reqPayload ChatCompletionRequest
 	// Allow unknown fields on /v1/chat/completions for OpenAI client compatibility.
 	if !decodeJSONStrict(w, r, p.requestBodyLimit(), false, &reqPayload) {
+		outcome = "validation_error"
 		return
 	}
 
 	routingStrategy, errCode, errMsg := validateChatCompletionRequest(&reqPayload, r.Header.Get("X-Routing-Strategy"))
 	if errCode != "" {
+		outcome = "validation_error"
 		writeJSONError(w, http.StatusBadRequest, "invalid_request_error", errCode, errMsg)
 		return
 	}
@@ -312,15 +326,18 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 	// Avoid turning already-cancelled or expired callers into overload rejections.
 	if err := reqCtx.Err(); err != nil {
 		if r.Context().Err() != nil {
+			outcome = "cancelled"
 			return
 		}
 		if errors.Is(err, context.DeadlineExceeded) {
+			outcome = "gateway_timeout"
 			writeGatewayTimeout(w)
 		}
 		return
 	}
 
 	if !p.tryAcquireAdmission() {
+		outcome = "admission_rejected"
 		w.Header().Set("Retry-After", "1")
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusTooManyRequests)
@@ -362,9 +379,11 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			if r.Context().Err() != nil {
+				outcome = "cancelled"
 				return
 			}
 			if errors.Is(err, context.DeadlineExceeded) {
+				outcome = "gateway_timeout"
 				writeGatewayTimeout(w)
 			}
 			return
@@ -373,6 +392,7 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case errors.Is(err, scheduler.ErrQueueFull):
+			outcome = "queue_full"
 			w.Header().Set("Retry-After", "1")
 			w.WriteHeader(http.StatusTooManyRequests)
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -383,6 +403,7 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 				},
 			})
 		case errors.Is(err, scheduler.ErrQueueClosed):
+			outcome = "queue_closed"
 			w.Header().Set("Retry-After", "1")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -393,6 +414,7 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 				},
 			})
 		default:
+			outcome = "upstream_error"
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"error": map[string]string{
@@ -410,7 +432,17 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 	// post-enqueue errors (including ErrWorkerOverloaded / ErrNoAvailableWorkers) emit an
 	// SSE error event without data: [DONE] rather than a post-commit HTTP 503 / Retry-After.
 	if reqPayload.Stream {
-		_ = StreamSSEResponse(w, r, req, reqPayload.Model)
+		err := streamSSEResponse(w, r, req, reqPayload.Model, p.metrics)
+		switch {
+		case err == nil:
+			outcome = "success"
+		case r.Context().Err() != nil:
+			outcome = "cancelled"
+		case errors.Is(err, cluster.ErrWorkerOverloaded), errors.Is(err, cluster.ErrNoAvailableWorkers):
+			outcome = "worker_overloaded"
+		default:
+			outcome = "upstream_error"
+		}
 		return
 	}
 
@@ -423,12 +455,15 @@ readLoop:
 	for !sawLast {
 		select {
 		case <-r.Context().Done():
+			outcome = "cancelled"
 			return
 		case <-reqCtx.Done():
 			if r.Context().Err() != nil {
+				outcome = "cancelled"
 				return
 			}
 			if errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
+				outcome = "gateway_timeout"
 				writeGatewayTimeout(w)
 			}
 			return
@@ -440,15 +475,22 @@ readLoop:
 				// Non-streaming requests have not committed headers yet, so worker
 				// overload/unavailability returns HTTP 503 with Retry-After: 1.
 				if errors.Is(chunk.Err, cluster.ErrWorkerOverloaded) || errors.Is(chunk.Err, cluster.ErrNoAvailableWorkers) {
+					outcome = "worker_overloaded"
 					w.Header().Set("Retry-After", "1")
 					http.Error(w, chunk.Err.Error(), http.StatusServiceUnavailable)
 					return
 				}
 				var upstreamErr *cluster.UpstreamError
 				if errors.As(chunk.Err, &upstreamErr) && upstreamErr.StatusCode >= 400 && upstreamErr.StatusCode <= 599 {
+					if upstreamErr.StatusCode >= 400 && upstreamErr.StatusCode < 500 && upstreamErr.StatusCode != http.StatusRequestTimeout && upstreamErr.StatusCode != http.StatusTooManyRequests {
+						outcome = "client_error"
+					} else {
+						outcome = "upstream_error"
+					}
 					http.Error(w, chunk.Err.Error(), upstreamErr.StatusCode)
 					return
 				}
+				outcome = "upstream_error"
 				http.Error(w, chunk.Err.Error(), http.StatusInternalServerError)
 				return
 			}
@@ -463,12 +505,15 @@ readLoop:
 
 	if !sawLast {
 		if r.Context().Err() != nil {
+			outcome = "cancelled"
 			return
 		}
 		if errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
+			outcome = "gateway_timeout"
 			writeGatewayTimeout(w)
 			return
 		}
+		outcome = "upstream_error"
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadGateway)
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -504,8 +549,27 @@ readLoop:
 		},
 	}
 
+	outcome = "success"
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(fullResponse)
+}
+
+// HandlePrometheusMetrics exposes gateway, scheduler, streaming, retry, membership,
+// and worker metrics in Prometheus text exposition format (version 0.0.4).
+func (p *ProxyHandler) HandlePrometheusMetrics(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	if r.Method == http.MethodHead || p.metrics == nil {
+		return
+	}
+	var workers []telemetry.WorkerSnapshot
+	if p.registry != nil {
+		workers = p.registry.Snapshots()
+	}
+	_ = p.metrics.WritePrometheus(w, workers)
 }
 
 // HandleMetrics returns the latest telemetry snapshot as JSON.

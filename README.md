@@ -40,6 +40,33 @@ make docker-down
 
 To enable optional bearer authentication between the gateways and `membership`, export `OMNISERVE_MEMBERSHIP_TOKEN` before running `make docker-up` and `make docker-smoke`.
 
+### Observability (Prometheus & Grafana)
+
+Both gateways expose dependency-free Prometheus text exposition metrics at `GET /metrics` (`:8081/metrics`, `:8082/metrics`) covering request throughput/outcomes, latency/TTFT/queue-wait histograms, queue depth/capacity, batch sizes, active SSE streams/errors, upstream attempts/retries/budget denials, worker health/saturation/draining, KV-cache hits/misses, and membership revision/sync health.
+
+To launch Prometheus (`:9090`) and Grafana (`:3000`, pre-provisioned with the **OmniServe-Go Gateway Overview** dashboard and anonymous read-only viewer access for localhost demos) alongside the stack:
+
+```bash
+docker compose --profile observability up --build -d
+```
+
+Example PromQL queries:
+
+```promql
+# Cluster p99 request latency
+histogram_quantile(0.99, sum by (le) (rate(omniserve_request_duration_seconds_bucket[1m])))
+
+# Error rate by terminal outcome
+sum by (outcome) (rate(omniserve_request_outcomes_total{outcome!="success"}[1m]))
+
+# Worker concurrency saturation (0..1)
+omniserve_worker_active_requests / clamp_min(omniserve_worker_max_concurrent, 1)
+
+# KV-cache hit ratio
+sum(rate(omniserve_kv_cache_hits_total[1m]))
+  / clamp_min(sum(rate(omniserve_kv_cache_hits_total[1m])) + sum(rate(omniserve_kv_cache_misses_total[1m])), 0.0001)
+```
+
 ---
 
 ## Architecture Overview
@@ -177,6 +204,7 @@ make web-dev   # http://localhost:5175 (proxies /v1, /api, /health to localhost:
 
 ### Gateway (`:8081`, `:8082`)
 - `GET /health` — liveness response
+- `GET /metrics` — Prometheus text exposition metrics (`0.0.4`)
 - `POST /v1/chat/completions` — OpenAI-compatible JSON and SSE streaming (`stream: true`)
   - Optional headers: `X-Routing-Strategy` (`prefix-hash`, `round-robin`, `least-loaded`), `X-Priority: high`
 - `GET /api/v1/metrics` — telemetry JSON snapshot
