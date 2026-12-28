@@ -222,3 +222,23 @@ func TestGracefulShutdownServerTimeoutInvokesCloseAndSharesDeadline(t *testing.T
 		t.Fatalf("expected queue closed after timeout shutdown, got %v", err)
 	}
 }
+
+func TestParseWorkerURLs(t *testing.T) {
+	urls, err := parseWorkerURLs("")
+	if err != nil || urls != nil {
+		t.Fatalf("expected nil,nil for empty input, got %v %v", urls, err)
+	}
+
+	urls, err = parseWorkerURLs(" http://worker-1:9001 , , http://worker-2:9002 ")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := []string{"http://worker-1:9001", "http://worker-2:9002"}
+	if !reflect.DeepEqual(urls, want) {
+		t.Fatalf("got %v, want %v", urls, want)
+	}
+
+	if _, err := parseWorkerURLs(" , , "); err == nil {
+		t.Fatal("expected error for separator-only worker URLs")
+	}
+}

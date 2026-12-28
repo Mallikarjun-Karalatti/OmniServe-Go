@@ -1,0 +1,17 @@
+.git
+.gitignore
+bin/
+# Exclude self-referential repo symlink so Docker build context cannot recurse.
+omniserve
+web/
+test/
+scripts/
+*.patch
+*.test
+*.out
+*.log
+*.md
+.DS_Store
+compose.yml
+Dockerfile
+Makefile
