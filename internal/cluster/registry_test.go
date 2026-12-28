@@ -919,6 +919,8 @@ func TestClusterHealthChecksStopCancelsInFlightPing(t *testing.T) {
 
 	reg := NewClusterRegistry(router.NewHashRing(16), telemetry.NewMetricsCollector())
 	reg.healthInterval = 10 * time.Millisecond
+	// Concurrency=1 verifies cancellation prevents starting subsequent worker pings.
+	reg.healthMaxConcurrency = 1
 	reg.httpClient = &http.Client{Timeout: 5 * time.Second}
 	reg.RegisterWorker(NewWorkerNode("Worker-1", srv1.URL, 16, false))
 	reg.RegisterWorker(NewWorkerNode("Worker-2", srv2.URL, 16, false))
@@ -4157,4 +4159,184 @@ func TestClusterRegistryDrainWorkerLifecycleAndPointerIdentity(t *testing.T) {
 			t.Fatalf("expected Worker-1 to remain in ring, got %v", rw)
 		}
 	})
+}
+
+func TestClusterHealthCheckConfigValidation(t *testing.T) {
+	reg := NewClusterRegistry(router.NewHashRing(16), telemetry.NewMetricsCollector())
+	if err := reg.SetHealthCheckConfig(0, time.Second, 4); !errors.Is(err, ErrInvalidHealthConfig) {
+		t.Fatalf("expected ErrInvalidHealthConfig for 0 interval, got %v", err)
+	}
+	if err := reg.SetHealthCheckConfig(time.Second, -time.Millisecond, 4); !errors.Is(err, ErrInvalidHealthConfig) {
+		t.Fatalf("expected ErrInvalidHealthConfig for negative timeout, got %v", err)
+	}
+	if err := reg.SetHealthCheckConfig(time.Second, time.Second, 0); !errors.Is(err, ErrInvalidHealthConfig) {
+		t.Fatalf("expected ErrInvalidHealthConfig for 0 concurrency, got %v", err)
+	}
+	if err := reg.SetHealthCheckConfig(50*time.Millisecond, 200*time.Millisecond, 2); err != nil {
+		t.Fatalf("expected valid config accepted, got %v", err)
+	}
+	iv, to, mc, _ := reg.snapshotHealthConfig()
+	if iv != 50*time.Millisecond || to != 200*time.Millisecond || mc != 2 {
+		t.Fatalf("unexpected health config: interval=%v timeout=%v maxConc=%d", iv, to, mc)
+	}
+}
+
+func TestClusterPingAllWorkersParallelBoundedAndSkipsDraining(t *testing.T) {
+	slowEntered := make(chan struct{}, 1)
+	slowRelease := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseFn := func() { releaseOnce.Do(func() { close(slowRelease) }) }
+	t.Cleanup(releaseFn)
+
+	var drainingHits atomic.Int64
+	var activePings atomic.Int64
+	var maxPings atomic.Int64
+
+	track := func(next http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			curr := activePings.Add(1)
+			for {
+				prev := maxPings.Load()
+				if curr <= prev || maxPings.CompareAndSwap(prev, curr) {
+					break
+				}
+			}
+			defer activePings.Add(-1)
+			next(w, r)
+		}
+	}
+
+	slowSrv := httptest.NewServer(track(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case slowEntered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-slowRelease:
+		case <-r.Context().Done():
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer slowSrv.Close()
+
+	fastHits := make(chan struct{}, 8)
+	fastSrv := httptest.NewServer(track(func(w http.ResponseWriter, r *http.Request) {
+		fastHits <- struct{}{}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer fastSrv.Close()
+
+	drainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		drainingHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer drainSrv.Close()
+
+	reg := NewClusterRegistry(router.NewHashRing(16), telemetry.NewMetricsCollector())
+	if err := reg.SetHealthCheckConfig(time.Second, 2*time.Second, 2); err != nil {
+		t.Fatalf("SetHealthCheckConfig failed: %v", err)
+	}
+
+	wSlow := NewWorkerNode("Worker-Slow", slowSrv.URL, 8, false)
+	wFast1 := NewWorkerNode("Worker-Fast-1", fastSrv.URL, 8, false)
+	wFast2 := NewWorkerNode("Worker-Fast-2", fastSrv.URL, 8, false)
+	wDrain := NewWorkerNode("Worker-Drain", drainSrv.URL, 8, false)
+	wDrain.SetDraining(true)
+
+	reg.RegisterWorker(wSlow)
+	reg.RegisterWorker(wFast1)
+	reg.RegisterWorker(wFast2)
+	reg.RegisterWorker(wDrain)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		reg.pingAllWorkers(context.Background())
+	}()
+
+	// Healthy siblings must be pinged while Worker-Slow is still blocked!
+	select {
+	case <-slowEntered:
+	case <-time.After(time.Second):
+		releaseFn()
+		t.Fatal("slow worker ping never started")
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case <-fastHits:
+		case <-time.After(time.Second):
+			releaseFn()
+			t.Fatalf("fast sibling %d was blocked behind slow worker ping", i+1)
+		}
+	}
+
+	releaseFn()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("pingAllWorkers did not finish after releasing slow worker")
+	}
+
+	if got := maxPings.Load(); got > 2 {
+		t.Fatalf("expected ping concurrency <= 2, got %d", got)
+	}
+	if drainingHits.Load() != 0 {
+		t.Fatalf("expected draining worker skipped by pingAllWorkers, got %d hits", drainingHits.Load())
+	}
+	if !wDrain.IsDraining() {
+		t.Fatal("expected draining flag preserved")
+	}
+}
+
+func TestClusterPingAllWorkersTTLMarksDeadWithoutUnregisterOrDraining(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	reg := NewClusterRegistry(router.NewHashRing(16), telemetry.NewMetricsCollector())
+	reg.SetWorkerTTL(30 * time.Second)
+	reg.httpClient = srv.Client()
+
+	wStale := NewWorkerNode("Worker-Stale", srv.URL, 8, false)
+	wStale.Breaker.nowFunc = func() time.Time { return now }
+	wStale.Breaker.SetOpenTimeout(10 * time.Second)
+
+	wDrain := NewWorkerNode("Worker-Drain", srv.URL, 8, false)
+	wDrain.Breaker.nowFunc = func() time.Time { return now }
+	wDrain.SetDraining(true)
+
+	reg.RegisterWorker(wStale)
+	reg.RegisterWorker(wDrain)
+	if !wStale.TryIncActive() {
+		t.Fatal("expected to hold active slot on wStale")
+	}
+	defer wStale.DecActiveWithOutcome(0, OutcomeCancelled)
+
+	// Advance past TTL: sweep marks wStale Dead (keeps it registered, active slot intact)
+	// and does NOT mark draining worker Dead.
+	now = now.Add(31 * time.Second)
+	reg.pingAllWorkers(context.Background())
+
+	if wStale.Breaker.State() != StateDead {
+		t.Fatalf("expected stale worker marked Dead, got %s", wStale.Breaker.State())
+	}
+	if _, ok := reg.GetWorker("Worker-Stale"); !ok {
+		t.Fatal("expected stale worker NOT unregistered on TTL expiry")
+	}
+	if wStale.Snapshot().ActiveRequests != 1 {
+		t.Fatal("expected TTL not to interrupt active requests")
+	}
+	if wDrain.Breaker.State() != StateHealthy || !wDrain.IsDraining() {
+		t.Fatalf("expected draining worker skipped by TTL, got state=%s draining=%v",
+			wDrain.Breaker.State(), wDrain.IsDraining())
+	}
+
+	// After half-open cooldown elapses, next sweep probes wStale and restores Healthy.
+	now = now.Add(10 * time.Second)
+	reg.pingAllWorkers(context.Background())
+	if wStale.Breaker.State() != StateHealthy {
+		t.Fatalf("expected stale worker recovered via half-open probe, got %s", wStale.Breaker.State())
+	}
 }

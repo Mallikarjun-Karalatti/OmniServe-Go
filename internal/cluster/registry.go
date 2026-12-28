@@ -39,6 +39,10 @@ const (
 	defaultMaxRetryRatio   = 0.2
 	defaultMinRetryReserve = 3.0
 	defaultMaxRetryTokens  = 20.0
+
+	defaultHealthInterval       = 2 * time.Second
+	defaultHealthTimeout        = 1 * time.Second
+	defaultHealthMaxConcurrency = 8
 )
 
 // RetryPolicy configures bounded, budget-controlled retries for real upstream
@@ -209,6 +213,7 @@ var (
 	ErrWorkerUnavailable         = errors.New("circuit breaker open / unavailable")
 	ErrWorkerOverloaded          = errors.New("all healthy inference workers are at concurrency capacity")
 	ErrWorkerDraining            = errors.New("worker is draining")
+	ErrInvalidHealthConfig       = errors.New("invalid health check configuration")
 	ErrNilResponseChan           = errors.New("request response channel is nil")
 	ErrMalformedUpstreamResponse = errors.New("malformed upstream chat completion response")
 	ErrUpstreamResponseTooLarge  = errors.New("upstream response exceeded maximum allowed size")
@@ -272,13 +277,16 @@ type ClusterRegistry struct {
 
 	roundRobinIdx uint64
 
-	// Health-check lifecycle fields guarded by healthMu. Never hold healthMu and mu together.
-	healthInterval time.Duration
-	healthMu       sync.Mutex
-	healthState    healthState
-	healthCancel   context.CancelFunc
-	healthDone     chan struct{}
-	healthWG       sync.WaitGroup
+	// Health-check lifecycle and configuration fields guarded by healthMu. Never hold healthMu and mu together.
+	healthInterval       time.Duration
+	healthTimeout        time.Duration
+	healthMaxConcurrency int
+	workerTTL            time.Duration // 0 disables stale-worker TTL expiration.
+	healthMu             sync.Mutex
+	healthState          healthState
+	healthCancel         context.CancelFunc
+	healthDone           chan struct{}
+	healthWG             sync.WaitGroup
 }
 
 // NewClusterRegistry creates a new cluster manager.
@@ -304,11 +312,13 @@ func NewClusterRegistry(ring *router.HashRing, metrics *telemetry.MetricsCollect
 			// Timeout stays 0 so per-request context deadlines control cancellation
 			// and future SSE streams are not truncated by a total client timeout.
 		},
-		healthInterval: 2 * time.Second,
-		healthState:    healthIdle,
-		healthDone:     make(chan struct{}),
-		retryPolicy:    DefaultRetryPolicy(),
-		retryBudget:    newRetryBudget(DefaultRetryPolicy()),
+		healthInterval:       defaultHealthInterval,
+		healthTimeout:        defaultHealthTimeout,
+		healthMaxConcurrency: defaultHealthMaxConcurrency,
+		healthState:          healthIdle,
+		healthDone:           make(chan struct{}),
+		retryPolicy:          DefaultRetryPolicy(),
+		retryBudget:          newRetryBudget(DefaultRetryPolicy()),
 	}
 	cr.inferenceTimeout.Store(int64(defaultInferenceTimeout))
 	return cr
@@ -468,6 +478,7 @@ func (c *ClusterRegistry) TryRegisterWorker(w *WorkerNode) error {
 	c.workers[w.WorkerID] = w
 	c.workerList = append(c.workerList, w)
 	c.ring.AddWorker(w.WorkerID)
+	w.Breaker.MarkHealthyNow()
 	return nil
 }
 
@@ -788,20 +799,97 @@ func (c *ClusterRegistry) Stop() {
 	c.healthMu.Unlock()
 }
 
+// SetHealthCheckConfig configures health-check interval, per-worker timeout,
+// and maximum concurrent pings. Non-positive values are rejected with
+// ErrInvalidHealthConfig without modifying existing settings.
+func (c *ClusterRegistry) SetHealthCheckConfig(interval, timeout time.Duration, maxConcurrency int) error {
+	if interval <= 0 || timeout <= 0 || maxConcurrency <= 0 {
+		return ErrInvalidHealthConfig
+	}
+	c.healthMu.Lock()
+	c.healthInterval = interval
+	c.healthTimeout = timeout
+	c.healthMaxConcurrency = maxConcurrency
+	c.healthMu.Unlock()
+	return nil
+}
+
+// SetWorkerTTL configures the opt-in staleness TTL for workers. When positive,
+// non-draining workers with no healthy observation within d are marked StateDead
+// during health-check sweeps (never unregistered). Zero or negative disables TTL.
+func (c *ClusterRegistry) SetWorkerTTL(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	c.healthMu.Lock()
+	c.workerTTL = d
+	c.healthMu.Unlock()
+}
+
+func (c *ClusterRegistry) snapshotHealthConfig() (interval, timeout time.Duration, maxConc int, ttl time.Duration) {
+	c.healthMu.Lock()
+	defer c.healthMu.Unlock()
+	interval = c.healthInterval
+	if interval <= 0 {
+		interval = defaultHealthInterval
+	}
+	timeout = c.healthTimeout
+	if timeout <= 0 {
+		timeout = defaultHealthTimeout
+	}
+	maxConc = c.healthMaxConcurrency
+	if maxConc <= 0 {
+		maxConc = defaultHealthMaxConcurrency
+	}
+	ttl = c.workerTTL
+	return interval, timeout, maxConc, ttl
+}
+
 func (c *ClusterRegistry) pingAllWorkers(ctx context.Context) {
+	_, timeout, maxConc, ttl := c.snapshotHealthConfig()
+
 	c.mu.RLock()
 	workers := make([]*WorkerNode, len(c.workerList))
 	copy(workers, c.workerList)
 	c.mu.RUnlock()
 
+	sem := make(chan struct{}, maxConc)
+	var wg sync.WaitGroup
+
 	for _, w := range workers {
 		if ctx.Err() != nil {
+			break
+		}
+		// Administrative draining is owned by DrainWorker; skip both pings and TTL.
+		if w.IsDraining() {
+			continue
+		}
+		if ttl > 0 {
+			w.Breaker.ExpireIfStale(ttl)
+		}
+
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			wg.Wait()
 			return
 		}
-		pingCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
-		_ = w.Ping(pingCtx, c.httpClient)
-		cancel()
+		if ctx.Err() != nil {
+			<-sem
+			break
+		}
+
+		wg.Add(1)
+		go func(node *WorkerNode) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			pingCtx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			_ = node.Ping(pingCtx, c.httpClient)
+		}(w)
 	}
+
+	wg.Wait()
 }
 
 // ToggleWorkerFailure allows simulating node outages or recovery from API / Web UI.
