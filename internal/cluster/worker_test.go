@@ -422,3 +422,73 @@ func TestWorkerDecActiveWithOutcomeClientError(t *testing.T) {
 		t.Fatalf("expected active=0 latency=0 after OutcomeClientError, got %+v", snap)
 	}
 }
+
+func TestWorkerTryIncActiveAndHasCapacity(t *testing.T) {
+	w := NewWorkerNode("Worker-1", "http://127.0.0.1:9001", 2, true)
+	if !w.HasCapacity() {
+		t.Fatal("expected worker to have capacity initially")
+	}
+	if !w.TryIncActive() || !w.TryIncActive() {
+		t.Fatal("expected first two TryIncActive calls to succeed")
+	}
+	if w.HasCapacity() {
+		t.Fatal("expected HasCapacity=false at MaxConcurrent")
+	}
+	if w.TryIncActive() {
+		t.Fatal("expected third TryIncActive call to fail at MaxConcurrent")
+	}
+	if snap := w.Snapshot(); snap.ActiveRequests != 2 || snap.TotalRequests != 2 {
+		t.Fatalf("expected active=2 total=2, got %+v", snap)
+	}
+
+	w.DecActiveWithOutcome(10, OutcomeSuccess)
+	if !w.HasCapacity() || !w.TryIncActive() {
+		t.Fatal("expected capacity after releasing one slot")
+	}
+	if snap := w.Snapshot(); snap.ActiveRequests != 2 || snap.TotalRequests != 3 {
+		t.Fatalf("expected active=2 total=3, got %+v", snap)
+	}
+
+	// Non-positive MaxConcurrent represents unlimited concurrency.
+	for _, unlimited := range []int64{0, -1} {
+		u := &WorkerNode{WorkerID: "U", MaxConcurrent: unlimited, Breaker: NewCircuitBreaker(5)}
+		if !u.HasCapacity() || !u.TryIncActive() || !u.TryIncActive() {
+			t.Fatalf("expected unlimited worker (MaxConcurrent=%d) to accept calls", unlimited)
+		}
+	}
+}
+
+func TestWorkerTryIncActiveConcurrentNeverOversubscribes(t *testing.T) {
+	const limit = int64(4)
+	const callers = 64
+	w := NewWorkerNode("Worker-1", "http://127.0.0.1:9001", limit, true)
+
+	start := make(chan struct{})
+	var acquired atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(callers)
+	for i := 0; i < callers; i++ {
+		go func() {
+			defer wg.Done()
+			<-start
+			if w.TryIncActive() {
+				acquired.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if got := acquired.Load(); got != limit {
+		t.Fatalf("expected exactly %d acquired slots, got %d", limit, got)
+	}
+	if snap := w.Snapshot(); snap.ActiveRequests != limit || snap.TotalRequests != limit {
+		t.Fatalf("expected active=total=%d, got %+v", limit, snap)
+	}
+	for i := int64(0); i < limit; i++ {
+		w.DecActiveWithOutcome(1, OutcomeSuccess)
+	}
+	if snap := w.Snapshot(); snap.ActiveRequests != 0 {
+		t.Fatalf("expected active=0 after releases, got %d", snap.ActiveRequests)
+	}
+}

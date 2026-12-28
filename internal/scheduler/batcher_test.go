@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -930,5 +931,195 @@ func TestDynamicBatcherExpiredFirstReqDispatchesImmediately(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("batcher did not dispatch already-expired request immediately")
+	}
+}
+
+func TestDynamicBatcherBoundsInFlightBatchesAndPreservesQueueDepth(t *testing.T) {
+	if def := DefaultBatchConfig(); def.MaxInFlightBatches != 4 {
+		t.Fatalf("expected DefaultBatchConfig().MaxInFlightBatches=4, got %d", def.MaxInFlightBatches)
+	}
+
+	q := NewBoundedQueue(16, nil)
+	started := make(chan struct{}, 16)
+	release := make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+
+	var active atomic.Int64
+	var maxActive atomic.Int64
+	var completed atomic.Int64
+
+	b := NewDynamicBatcher(q, BatchConfig{MaxBatchSize: 1, BatchTimeout: 5 * time.Millisecond},
+		func(ctx context.Context, batch []*Request) error {
+			curr := active.Add(1)
+			for {
+				prev := maxActive.Load()
+				if curr <= prev || maxActive.CompareAndSwap(prev, curr) {
+					break
+				}
+			}
+			started <- struct{}{}
+			<-release
+			active.Add(-1)
+			completed.Add(int64(len(batch)))
+			for _, req := range batch {
+				req.CloseResponse()
+			}
+			return nil
+		}, nil)
+
+	b.Start(context.Background())
+
+	const total = 7
+	for i := 0; i < total; i++ {
+		if err := q.Push(&Request{ID: fmt.Sprintf("r-%d", i), ResponseChan: make(chan StreamChunk, 1), Context: context.Background()}); err != nil {
+			t.Fatalf("push %d failed: %v", i, err)
+		}
+	}
+
+	for i := 0; i < 4; i++ {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for batch %d to start", i+1)
+		}
+	}
+
+	// Ensure no 5th batch starts while all 4 default slots are occupied and queue depth stays 3.
+	select {
+	case <-started:
+		t.Fatal("batcher exceeded default MaxInFlightBatches=4")
+	case <-time.After(30 * time.Millisecond):
+	}
+	if depth := q.Len(); depth != 3 {
+		t.Fatalf("expected 3 requests to remain queued during saturation, got %d", depth)
+	}
+	if got := maxActive.Load(); got != 4 {
+		t.Fatalf("expected maxActive=4, got %d", got)
+	}
+
+	close(release)
+	b.Stop()
+
+	if got := completed.Load(); got != total {
+		t.Fatalf("expected %d completed requests, got %d", total, got)
+	}
+	if got := maxActive.Load(); got > 4 {
+		t.Fatalf("expected maxActive<=4, got %d", got)
+	}
+	if q.Len() != 0 {
+		t.Fatalf("expected empty queue after Stop, got %d", q.Len())
+	}
+}
+
+func TestDynamicBatcherReleasesSlotOnAbnormalExit(t *testing.T) {
+	q := NewBoundedQueue(8, nil)
+	var count atomic.Int64
+	secondDone := make(chan struct{}, 1)
+
+	b := NewDynamicBatcher(q, BatchConfig{MaxBatchSize: 1, BatchTimeout: 5 * time.Millisecond, MaxInFlightBatches: 1},
+		func(ctx context.Context, batch []*Request) error {
+			n := count.Add(1)
+			for _, req := range batch {
+				req.CloseResponse()
+			}
+			if n == 1 {
+				// Simulate abnormal goroutine termination that still runs defers (like panic unwind).
+				runtime.Goexit()
+			}
+			secondDone <- struct{}{}
+			return nil
+		}, nil)
+
+	b.Start(context.Background())
+	defer b.Stop()
+
+	if err := q.Push(&Request{ID: "exit-1", ResponseChan: make(chan StreamChunk, 1), Context: context.Background()}); err != nil {
+		t.Fatalf("push 1 failed: %v", err)
+	}
+	if err := q.Push(&Request{ID: "exit-2", ResponseChan: make(chan StreamChunk, 1), Context: context.Background()}); err != nil {
+		t.Fatalf("push 2 failed: %v", err)
+	}
+
+	select {
+	case <-secondDone:
+	case <-time.After(time.Second):
+		t.Fatal("semaphore slot was not released after abnormal handler exit")
+	}
+}
+
+func TestDynamicBatcherShutdownDrainsWithoutExceedingMaxInFlight(t *testing.T) {
+	q := NewBoundedQueue(16, nil)
+	started := make(chan struct{}, 16)
+	release := make(chan struct{})
+	var active atomic.Int64
+	var maxActive atomic.Int64
+	var completed atomic.Int64
+
+	b := NewDynamicBatcher(q, BatchConfig{MaxBatchSize: 1, BatchTimeout: 5 * time.Millisecond, MaxInFlightBatches: 2},
+		func(ctx context.Context, batch []*Request) error {
+			curr := active.Add(1)
+			for {
+				prev := maxActive.Load()
+				if curr <= prev || maxActive.CompareAndSwap(prev, curr) {
+					break
+				}
+			}
+			started <- struct{}{}
+			<-release
+			active.Add(-1)
+			completed.Add(int64(len(batch)))
+			for _, req := range batch {
+				req.CloseResponse()
+			}
+			return nil
+		}, nil)
+
+	b.Start(context.Background())
+
+	const total = 6
+	for i := 0; i < total; i++ {
+		if err := q.Push(&Request{ID: fmt.Sprintf("drain-%d", i), ResponseChan: make(chan StreamChunk, 1), Context: context.Background()}); err != nil {
+			t.Fatalf("push %d failed: %v", i, err)
+		}
+	}
+
+	for i := 0; i < 2; i++ {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for slot %d", i+1)
+		}
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		defer close(stopDone)
+		b.Stop()
+	}()
+
+	select {
+	case <-stopDone:
+		t.Fatal("Stop returned while handlers were still blocked")
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case <-stopDone:
+	case <-time.After(time.Second):
+		t.Fatal("Stop did not finish draining after handlers were released")
+	}
+
+	if got := completed.Load(); got != total {
+		t.Fatalf("expected all %d requests drained, got %d", total, got)
+	}
+	if got := maxActive.Load(); got != 2 {
+		t.Fatalf("expected maxActive=2 during drain, got %d", got)
 	}
 }

@@ -57,11 +57,41 @@ type UsageTelemetry struct {
 
 // ProxyHandler encapsulates HTTP endpoints for the OmniServe-Go gateway.
 type ProxyHandler struct {
-	queue          *scheduler.BoundedQueue
-	registry       *cluster.ClusterRegistry
-	metrics        *telemetry.MetricsCollector
-	batcher        *scheduler.DynamicBatcher
-	requestTimeout atomic.Int64 // Optional per-request gateway timeout in nanoseconds (0 = disabled).
+	queue               *scheduler.BoundedQueue
+	registry            *cluster.ClusterRegistry
+	metrics             *telemetry.MetricsCollector
+	batcher             *scheduler.DynamicBatcher
+	requestTimeout      atomic.Int64 // Optional per-request gateway timeout in nanoseconds (0 = disabled).
+	maxInFlightRequests atomic.Int64 // Optional admission limit across HTTP handlers (0 = disabled).
+	inFlightRequests    atomic.Int64 // Current admitted HTTP requests (including streaming).
+}
+
+// SetMaxInFlightRequests configures an optional gateway-wide admission cap
+// covering requests from admission through HTTP handler completion (including
+// streaming responses). Non-positive values disable the cap (default 0).
+func (p *ProxyHandler) SetMaxInFlightRequests(n int) {
+	if n <= 0 {
+		p.maxInFlightRequests.Store(0)
+		return
+	}
+	p.maxInFlightRequests.Store(int64(n))
+}
+
+func (p *ProxyHandler) tryAcquireAdmission() bool {
+	limit := p.maxInFlightRequests.Load()
+	for {
+		curr := p.inFlightRequests.Load()
+		if limit > 0 && curr >= limit {
+			return false
+		}
+		if p.inFlightRequests.CompareAndSwap(curr, curr+1) {
+			return true
+		}
+	}
+}
+
+func (p *ProxyHandler) releaseAdmission() {
+	p.inFlightRequests.Add(-1)
 }
 
 // SetRequestTimeout configures an optional per-request gateway timeout.
@@ -170,7 +200,7 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 	}
 	defer cancel()
 
-	// Avoid enqueueing requests that are already cancelled or past their deadline.
+	// Avoid turning already-cancelled or expired callers into overload rejections.
 	if err := reqCtx.Err(); err != nil {
 		if r.Context().Err() != nil {
 			return
@@ -180,6 +210,21 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 		}
 		return
 	}
+
+	if !p.tryAcquireAdmission() {
+		w.Header().Set("Retry-After", "1")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error": map[string]string{
+				"message": "Gateway admission limit reached (429 Too Many Requests). Backpressure active.",
+				"type":    "rate_limit_error",
+				"code":    "admission_limit_exceeded",
+			},
+		})
+		return
+	}
+	defer p.releaseAdmission()
 
 	req := &scheduler.Request{
 		ID:              reqID,
@@ -219,6 +264,7 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case errors.Is(err, scheduler.ErrQueueFull):
+			w.Header().Set("Retry-After", "1")
 			w.WriteHeader(http.StatusTooManyRequests)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"error": map[string]string{
@@ -228,6 +274,7 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 				},
 			})
 		case errors.Is(err, scheduler.ErrQueueClosed):
+			w.Header().Set("Retry-After", "1")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"error": map[string]string{
@@ -250,7 +297,9 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 	}
 
 	// SSE Streaming response. Never write a second HTTP response after streaming returns;
-	// StreamSSEResponse handles pre-header errors and emits SSE error events after headers.
+	// StreamSSEResponse commits 200 text/event-stream before reading the first chunk, so
+	// post-enqueue errors (including ErrWorkerOverloaded / ErrNoAvailableWorkers) emit an
+	// SSE error event without data: [DONE] rather than a post-commit HTTP 503 / Retry-After.
 	if reqPayload.Stream {
 		_ = StreamSSEResponse(w, r, req, reqPayload.Model)
 		return
@@ -279,6 +328,13 @@ readLoop:
 				break readLoop
 			}
 			if chunk.Err != nil {
+				// Non-streaming requests have not committed headers yet, so worker
+				// overload/unavailability returns HTTP 503 with Retry-After: 1.
+				if errors.Is(chunk.Err, cluster.ErrWorkerOverloaded) || errors.Is(chunk.Err, cluster.ErrNoAvailableWorkers) {
+					w.Header().Set("Retry-After", "1")
+					http.Error(w, chunk.Err.Error(), http.StatusServiceUnavailable)
+					return
+				}
 				var upstreamErr *cluster.UpstreamError
 				if errors.As(chunk.Err, &upstreamErr) && upstreamErr.StatusCode >= 400 && upstreamErr.StatusCode <= 599 {
 					http.Error(w, chunk.Err.Error(), upstreamErr.StatusCode)

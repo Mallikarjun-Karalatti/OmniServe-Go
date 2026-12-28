@@ -194,7 +194,11 @@ type BoundedQueue struct {
 }
 
 // NewBoundedQueue creates a new bounded queue with backpressure.
+// Non-positive capacities are normalized to 1 to prevent panics and silent total rejection.
 func NewBoundedQueue(capacity int, metrics *telemetry.MetricsCollector) *BoundedQueue {
+	if capacity <= 0 {
+		capacity = 1
+	}
 	bq := &BoundedQueue{
 		capacity: capacity,
 		pq:       make(priorityHeap, 0, capacity),

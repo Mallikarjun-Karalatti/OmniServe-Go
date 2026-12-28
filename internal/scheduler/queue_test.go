@@ -396,6 +396,27 @@ func TestBoundedQueuePopNowaitDrainsAfterClose(t *testing.T) {
 	}
 }
 
+func TestBoundedQueueNonPositiveCapacityNormalizedToOne(t *testing.T) {
+	for _, capVal := range []int{0, -1, -100} {
+		q := NewBoundedQueue(capVal, nil)
+		if q.Capacity() != 1 {
+			t.Fatalf("NewBoundedQueue(%d).Capacity() = %d, want 1", capVal, q.Capacity())
+		}
+		if err := q.Push(&Request{ID: "first"}); err != nil {
+			t.Fatalf("cap=%d expected first Push to succeed, got %v", capVal, err)
+		}
+		if err := q.Push(&Request{ID: "second"}); !errors.Is(err, ErrQueueFull) {
+			t.Fatalf("cap=%d expected second Push to return ErrQueueFull, got %v", capVal, err)
+		}
+		if got := q.PopNowait(); got == nil || got.ID != "first" {
+			t.Fatalf("cap=%d expected first item popped, got %v", capVal, got)
+		}
+		if q.Len() != 0 {
+			t.Fatalf("cap=%d expected empty queue, got %d", capVal, q.Len())
+		}
+	}
+}
+
 func TestBoundedQueueCloseIdempotentAndClosesNotify(t *testing.T) {
 	q := NewBoundedQueue(4, nil)
 
