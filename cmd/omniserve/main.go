@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -113,18 +114,50 @@ func gracefulShutdown(
 	return serverErr, batcherErr
 }
 
+func parseWorkerURLs(raw string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	parts := strings.Split(raw, ",")
+	urls := make([]string, 0, len(parts))
+	for _, p := range parts {
+		u := strings.TrimSpace(p)
+		if u == "" {
+			continue
+		}
+		urls = append(urls, u)
+	}
+	if len(urls) == 0 {
+		return nil, fmt.Errorf("no valid worker URLs provided")
+	}
+	return urls, nil
+}
+
 func main() {
 	port := flag.Int("port", 8081, "Port for OmniServe-Go HTTP gateway (default 8081)")
 	maxBatchSize := flag.Int("batch-size", 16, "Maximum dynamic batch size (default 16)")
 	batchTimeoutMs := flag.Int("batch-timeout-ms", 10, "Batch timeout window in milliseconds (default 10ms)")
 	queueCapacity := flag.Int("queue-capacity", 2048, "Maximum bounded queue capacity before 429 backpressure (default 2048)")
-	workerCount := flag.Int("workers", 3, "Number of mock GPU worker nodes (default 3)")
+	workerCount := flag.Int("workers", 3, "Number of mock GPU worker nodes when no -worker-urls or -membership-url is set (default 3)")
+	workerURLsFlag := flag.String("worker-urls", "", "Comma-separated real HTTP/SSE worker URLs (e.g. http://worker-1:9001,http://worker-2:9002)")
+	workerMaxConcurrent := flag.Int64("worker-max-concurrent", 64, "Per-worker MaxConcurrent limit for -worker-urls mode (default 64)")
+	membershipURL := flag.String("membership-url", "", "Optional HTTP membership control-plane URL (e.g. http://membership:8090)")
+	membershipToken := flag.String("membership-token", "", "Optional bearer token for -membership-url (falls back to OMNISERVE_MEMBERSHIP_TOKEN)")
+	requestTimeout := flag.Duration("request-timeout", 0, "Optional per-request gateway timeout (0 = disabled)")
+	inferenceTimeout := flag.Duration("inference-timeout", 30*time.Second, "Per-attempt upstream inference timeout (default 30s)")
+	maxInFlight := flag.Int("max-inflight", 0, "Optional gateway-wide admission limit (0 = disabled)")
+	maxAttempts := flag.Int("max-attempts", 1, "Maximum upstream attempts including initial request (1 = retries disabled)")
 	shutdownTimeout := flag.Duration("shutdown-timeout", defaultShutdownTimeout, "Graceful shutdown timeout (default 10s)")
 	flag.Parse()
 
 	effectiveShutdownTimeout := normalizeShutdownTimeout(*shutdownTimeout)
 	if *shutdownTimeout <= 0 {
 		log.Printf("Invalid -shutdown-timeout %v; using default %v\n", *shutdownTimeout, effectiveShutdownTimeout)
+	}
+
+	token := *membershipToken
+	if token == "" {
+		token = os.Getenv("OMNISERVE_MEMBERSHIP_TOKEN")
 	}
 
 	log.Println("=================================================================")
@@ -134,7 +167,6 @@ func main() {
 	log.Printf("Max Batch Size      : %d\n", *maxBatchSize)
 	log.Printf("Batch Timeout       : %d ms\n", *batchTimeoutMs)
 	log.Printf("Max Queue Capacity  : %d requests (HTTP 429 on overflow)\n", *queueCapacity)
-	log.Printf("Mock Worker Nodes   : %d (Worker-1 .. Worker-%d)\n", *workerCount, *workerCount)
 	log.Printf("Routing Strategy    : Prefix-Aware Consistent Hash Ring (KV-cache affinity)\n")
 
 	rootCtx, rootCancel := context.WithCancel(context.Background())
@@ -146,9 +178,45 @@ func main() {
 	// 2. Initialize prefix consistent hash ring
 	hashRing := router.NewHashRing(64)
 
-	// 3. Initialize cluster registry and mock workers
+	// 3. Initialize cluster registry and configure timeouts / retries
 	clusterReg := cluster.NewClusterRegistry(hashRing, metricsCollector)
-	clusterReg.InitializeMockCluster(*workerCount)
+	if *inferenceTimeout > 0 {
+		clusterReg.SetInferenceTimeout(*inferenceTimeout)
+	}
+	if *maxAttempts > 1 {
+		policy := cluster.DefaultRetryPolicy()
+		policy.MaxAttempts = *maxAttempts
+		clusterReg.SetRetryPolicy(policy)
+		log.Printf("Retry Policy        : enabled (max_attempts=%d)\n", *maxAttempts)
+	}
+
+	switch {
+	case strings.TrimSpace(*membershipURL) != "":
+		var opts []cluster.HTTPMembershipStoreOption
+		if token != "" {
+			opts = append(opts, cluster.WithClientAuthToken(token))
+		}
+		store := cluster.NewHTTPMembershipStore(*membershipURL, opts...)
+		if err := clusterReg.StartMembershipSync(rootCtx, store); err != nil {
+			log.Fatalf("Failed to start membership sync against %s: %v\n", *membershipURL, err)
+		}
+		log.Printf("Cluster Mode        : HTTP membership sync (%s)\n", *membershipURL)
+	case strings.TrimSpace(*workerURLsFlag) != "":
+		urls, err := parseWorkerURLs(*workerURLsFlag)
+		if err != nil {
+			log.Fatalf("Invalid -worker-urls: %v\n", err)
+		}
+		for i, u := range urls {
+			worker := cluster.NewWorkerNode(fmt.Sprintf("Worker-%d", i+1), u, *workerMaxConcurrent, false)
+			if err := clusterReg.TryRegisterWorker(worker); err != nil {
+				log.Fatalf("Invalid worker %d (%s): %v\n", i+1, u, err)
+			}
+		}
+		log.Printf("Cluster Mode        : static HTTP workers (%d)\n", len(urls))
+	default:
+		clusterReg.InitializeMockCluster(*workerCount)
+		log.Printf("Cluster Mode        : %d internal mock workers (Worker-1 .. Worker-%d)\n", *workerCount, *workerCount)
+	}
 	clusterReg.StartHealthChecks(rootCtx)
 
 	// 4. Initialize bounded queue with backpressure
@@ -169,6 +237,12 @@ func main() {
 
 	// 6. Setup HTTP proxy handler
 	proxyHandler := proxy.NewProxyHandler(taskQueue, clusterReg, metricsCollector, dynamicBatcher)
+	if *requestTimeout > 0 {
+		proxyHandler.SetRequestTimeout(*requestTimeout)
+	}
+	if *maxInFlight > 0 {
+		proxyHandler.SetMaxInFlightRequests(*maxInFlight)
+	}
 	mux := http.NewServeMux()
 	proxyHandler.RegisterRoutes(mux)
 

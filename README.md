@@ -1,227 +1,199 @@
 # OmniServe-Go
 
-> **Intelligent Distributed LLM Gateway, Continuous Dynamic Batching Engine & Prefix-Aware KV-Cache Affinity Router**
+> **Pure-stdlib Go inference gateway with continuous dynamic batching, prefix-aware consistent-hash routing, circuit breaking, backpressure, SSE streaming, and cross-process HTTP membership synchronization.**
 
-OmniServe-Go is a production-grade, ultra-low-latency LLM gateway written in Go. It solves tail-latency amplification, memory fragmentation, and GPU cache thrashing under heavy multi-tenant LLM traffic through time- and size-bounded continuous dynamic batching, 64-bit FNV prefix-aware consistent hashing for KV-cache affinity, adaptive circuit breaking, and zero-copy `sync.Pool` SSE streaming.
+OmniServe-Go exposes an OpenAI-compatible `/v1/chat/completions` API in front of HTTP/SSE inference workers. It implements bounded priority queuing, time/size-bounded dynamic batching, per-worker concurrency limits, deadline propagation, bounded upstream retries with retry budgets, worker draining, single-probe half-open recovery, and an optional single-node HTTP membership control plane for synchronizing multiple gateway instances.
 
----
-
-## Complete 3-Project Portfolio Overview
-
-With OmniServe-Go in place alongside CodePilot and VektorDB, your resume portfolio covers the full vertical slice of systems-for-AI:
-
-```
-┌──────────────────────────────────────────────────────────────┐
-│ 1. CodePilot — Application & Semantic Retrieval Layer        │
-│    • AST-aware code chunking, RRF hybrid search, MCP agents  │
-└──────────────────────────────┬───────────────────────────────┘
-                               │ queries
-                               ▼
-┌──────────────────────────────────────────────────────────────┐
-│ 2. VektorDB — Low-Level Storage & Compute Engine             │
-│    • C++ HNSW, ARM NEON SIMD (4.11x speedup), WAL durability │
-└──────────────────────────────┬───────────────────────────────┘
-                               │ model requests routed via
-                               ▼
-┌──────────────────────────────────────────────────────────────┐
-│ 3. OmniServe-Go — Distributed Inference & Gateway Layer      │
-│    • Continuous batching, KV-cache affinity, p99 backpressure│
-└──────────────────────────────┘
-```
+> **Important Scope Disclaimers**
+> - **`cmd/mockworker` is synthetic**: it speaks the OpenAI-compatible HTTP/SSE protocol with configurable delays so you can exercise forwarding, streaming, retries, and failover locally. It does **not** run a real LLM or GPU backend.
+> - **`cmd/membership` is a single-node HTTP control plane**: it demonstrates cross-process membership synchronization, monotonic revisions, epoch detection, and compaction recovery between independent gateways. It is **not** a replicated HA consensus system (no Raft/etcd).
+> - **No fabricated GPU benchmarks**: measure local Go performance directly on your machine using `make bench`.
 
 ---
 
-## Benchmark Comparison & Target Metrics
+## Quickstart: Local Multi-Gateway Stack (Docker Compose)
 
-| Architecture Strategy | Sustained QPS | Dynamic Batch Size | Median TTFT | p99 Latency | Heap Allocations |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Direct Forwarding (No Batching)** | 1,200 | 1 (Fixed) | 410 ms | 1.82 s | 32 allocs/req |
-| **Dynamic Batching (10ms Window)** | 8,500 | 16–32 | 240 ms | 610 ms | 4 allocs/req (`sync.Pool`) |
-| **Prefix-Aware KV Hash Routing** | 12,400 | 32 (Affinity) | 180 ms | 490 ms | 4 allocs/req |
+The Compose topology starts six containers bound to `127.0.0.1`:
 
-*Benchmarks measured on Apple M3 (8 cores) with 1,500 concurrent synthetic burst requests.*
+| Service | Host Port | Binary / Image | Role |
+| :--- | :--- | :--- | :--- |
+| `membership` | `:8090` | `cmd/membership` | Single-node HTTP/SSE membership control plane seeded with `Worker-1` and `Worker-2` |
+| `worker-1` | `:9001` | `cmd/mockworker` | Synthetic OpenAI-compatible HTTP/SSE worker (`Worker-1`) |
+| `worker-2` | `:9002` | `cmd/mockworker` | Synthetic OpenAI-compatible HTTP/SSE worker (`Worker-2`) |
+| `gateway-1` | `:8081` | `cmd/omniserve` | Gateway instance #1 synced from `membership` (`-max-attempts=2`, `-inference-timeout=15s`) |
+| `gateway-2` | `:8082` | `cmd/omniserve` | Gateway instance #2 synced from `membership` |
+| `web` | `:5175` | `web/` (`nginx`) | React/Vite observability dashboard proxying `/v1`, `/api`, `/health` to `gateway-1` |
+
+```bash
+# Build and start all services, waiting for healthchecks
+make docker-up
+
+# Verify health, membership sync across both gateways, JSON + SSE streaming,
+# simulated worker failure/failover, and dynamic member add/remove
+make docker-smoke
+
+# Open the dashboard at http://localhost:5175
+
+# Stop and clean up containers
+make docker-down
+```
+
+To enable optional bearer authentication between the gateways and `membership`, export `OMNISERVE_MEMBERSHIP_TOKEN` before running `make docker-up` and `make docker-smoke`.
 
 ---
 
-## Architectural Highlights
+## Architecture Overview
 
 ```
-                                  Client Request
-                                        │
-                                        ▼
-                   ┌─────────────────────────────────────────┐
-                   │        HTTP Proxy Handler (:8081)       │
-                   │   POST /v1/chat/completions (OpenAI)    │
-                   └────────────────────┬────────────────────┘
-                                        │
-                         Queue capacity check (Backpressure)
-                                        │
-                                        ▼
-                   ┌─────────────────────────────────────────┐
-                   │    Bounded Priority Queue (Cap: 2048)   │
-                   │        Returns HTTP 429 if full         │
-                   └────────────────────┬────────────────────┘
-                                        │
-                              Batched Pop (Timeout/Size)
-                                        │
-                                        ▼
-                   ┌─────────────────────────────────────────┐
-                   │       Continuous Dynamic Batcher        │
-                   │     Window: 10ms | Max Batch Size: 32   │
-                   │     Zero-GC `sync.Pool` Slice Recycling │
-                   └────────────────────┬────────────────────┘
-                                        │
-                           Prefix Hash (64-bit FNV-1a)
-                                        │
-                                        ▼
-                   ┌─────────────────────────────────────────┐
-                   │     Consistent Hash Ring (64 vnodes)    │
-                   │       KV-Cache Affinity & Failover      │
-                   └───────┬────────────┬────────────┬───────┘
-                           │            │            │
-                           ▼            ▼            ▼
-                     ┌───────────┐┌───────────┐┌───────────┐
-                     │ Worker-1  ││ Worker-2  ││ Worker-3  │
-                     │  Circuit  ││  Circuit  ││  Circuit  │
-                     │  Breaker  ││  Breaker  ││  Breaker  │
-                     └───────────┘└───────────┘└───────────┘
+                                  Client / Dashboard (:5175)
+                                              │
+                       ┌──────────────────────┴──────────────────────┐
+                       ▼                                             ▼
+            ┌─────────────────────┐                       ┌─────────────────────┐
+            │   gateway-1 (:8081) │                       │   gateway-2 (:8082) │
+            │  • Validation/limits│                       │  • Validation/limits│
+            │  • Admission (429)  │                       │  • Admission (429)  │
+            │  • Bounded Queue    │                       │  • Bounded Queue    │
+            │  • Dynamic Batcher  │                       │  • Dynamic Batcher  │
+            │  • Hash Ring + CB   │                       │  • Hash Ring + CB   │
+            └──────────┬──────────┘                       └──────────┬──────────┘
+                       │         SSE watch + snapshot sync           │
+                       └──────────────────┬──────────────────────────┘
+                                          ▼
+                               ┌─────────────────────┐
+                               │  membership (:8090) │
+                               │  single-node HTTP   │
+                               └─────────────────────┘
+                                          │
+                       ┌──────────────────┴──────────────────┐
+                       ▼                                     ▼
+            ┌─────────────────────┐               ┌─────────────────────┐
+            │   worker-1 (:9001)  │               │   worker-2 (:9002)  │
+            │  synthetic HTTP/SSE │               │  synthetic HTTP/SSE │
+            └─────────────────────┘               └─────────────────────┘
 ```
 
-1. **Continuous Dynamic Batching (`internal/scheduler/batcher.go`)**:
-   - Time-bounded (`BatchTimeout = 10ms`) and size-bounded (`MaxBatchSize = 16..32`).
-   - Uses `sync.Pool` to recycle batch slice pointers (`*[]*Request`), eliminating garbage collector pauses under sustained loads.
-
-2. **Bounded Priority Queue with Backpressure (`internal/scheduler/queue.go`)**:
-   - Concurrency-safe binary heap prioritizing VIP/urgent requests (`Priority`) and preserving arrival fairness (FIFO).
-   - Rejects traffic with HTTP 429 Too Many Requests when the queue reaches `MaxQueueCapacity` (2048).
-
-3. **Prefix-Aware Consistent Hashing Router (`internal/router/`)**:
-   - Extracts system instructions and common chat prefixes, hashing them into a 64-bit integer using FNV-1a.
-   - Consistent hash ring distributes requests across 64 virtual nodes per physical GPU backend, pinning requests with identical prompts to the same worker to maximize KV-cache reuse.
-   - Clockwise ring failover automatically bypasses degraded or dead nodes.
-
-4. **Adaptive Circuit Breaker (`internal/cluster/worker.go`)**:
-   - Tracks consecutive timeouts and execution failures.
-   - If failures $\ge 5$, the node transitions to `Dead`, the breaker trips, and traffic is instantly re-routed to healthy cluster nodes.
-   - Background goroutine executes `/health` pings every 2 seconds, automatically recovering healed nodes after consecutive successful probes.
-
-5. **Zero-Copy SSE Streamer (`internal/proxy/sse.go`)**:
-   - Streams token chunks to clients using `net/http.Flusher`.
-   - Allocates byte buffers from a `sync.Pool` (`bytes.Buffer`), formatting standard OpenAI `chat.completion.chunk` event streams with near-zero allocations.
-   - Detects client cancellations immediately, cascading context aborts upstream to prevent orphaned GPU computation.
-
-6. **Observability Dashboard (`web/`)**:
-   - Real-time Vite + React + TypeScript + Tailwind CSS console with live 500ms SSE telemetry streaming (`/api/v1/stream/metrics`).
-   - Interactive LLM playground with streaming token output, KV-cache hit badges, and manual circuit breaker fault injection.
+### Key Implemented Capabilities
+- **Request Validation & Body Limits** (`internal/proxy/handler.go`): bounded body decoding (1 MiB chat default, 64 KiB admin), strict JSON handling, structured 400/413 errors before admission or queuing.
+- **Backpressure & Admission Control** (`internal/proxy`, `internal/scheduler`, `internal/cluster`): optional gateway-wide in-flight admission cap (`429`), bounded priority queue (`429` full, `503` closed), bounded in-flight batch dispatches, atomic per-worker concurrency limits (`503` + `Retry-After: 1` for non-streaming saturation; SSE error event without `[DONE]` for post-enqueue streaming overload).
+- **Real Upstream HTTP & SSE Forwarding** (`internal/cluster/registry.go`): OpenAI-compatible JSON and bounded incremental SSE parsing requiring a blank-line-terminated `data: [DONE]` for success; caller cancellation and gateway timeouts are classified separately from worker breaker failures.
+- **Deadline Propagation & Graceful Shutdown** (`internal/scheduler/batcher.go`, `cmd/omniserve/main.go`): request deadlines tighten batch collection timers; shutdown shares a single deadline across HTTP draining, queue closure, batcher draining, and health-check termination.
+- **Bounded Retries & Retry Budgets** (`internal/cluster/registry.go`): opt-in retries for eligible upstream failures (`408`, `429`, `502`, `503`, `504`, retryable transport errors) with worker exclusion, exponential backoff with jitter, and token-bucket retry budgets.
+- **Worker Lifecycle & Recovery** (`internal/cluster/worker.go`, `internal/cluster/registry.go`): atomic draining state independent of breaker health, bounded parallel `/health` checks, single-probe `Dead -> HalfOpen -> Healthy` recovery, and optional worker TTL expiration.
+- **Cross-Process Membership Control Plane** (`internal/cluster/membership.go`, `internal/cluster/http_store.go`, `cmd/membership`): backend-agnostic `MembershipStore` interface, deterministic `MemoryMembershipStore`, and single-node HTTP/SSE `HTTPMembershipServer` / `HTTPMembershipStore` with monotonic revisions, random server epoch detection, and HTTP 410 compaction recovery.
 
 ---
 
 ## Project Structure
 
 ```
-omniserve/
+.
 ├── cmd/
-│   └── omniserve/
-│       └── main.go                 # Daemon startup, flags, graceful shutdown
+│   ├── omniserve/        # Gateway daemon & graceful shutdown
+│   ├── membership/       # Single-node HTTP/SSE membership control plane
+│   └── mockworker/       # Synthetic OpenAI-compatible HTTP/SSE worker
 ├── internal/
-│   ├── scheduler/
-│   │   ├── batcher.go              # Time/size-bounded continuous dynamic batcher
-│   │   └── queue.go                # Bounded priority task queue with backpressure
-│   ├── router/
-│   │   ├── hashring.go             # Consistent hashing for KV-cache affinity
-│   │   └── prefix.go               # Prompt system/prefix tokenizer & hash extractor
-│   ├── cluster/
-│   │   ├── worker.go               # Worker health check, circuit breaker, load metrics
-│   │   └── registry.go             # Worker cluster management (up to N local mock/vLLM endpoints)
-│   ├── proxy/
-│   │   ├── handler.go              # OpenAI-compatible /v1/chat/completions HTTP handler
-│   │   └── sse.go                  # Zero-copy sync.Pool byte-buffer SSE token streamer
-│   └── telemetry/
-│       └── metrics.go              # TTFT, QPS, token throughput, queue depth tracking
-├── web/                            # React + TypeScript Vite Observability Console
-│   ├── src/
-│   │   ├── components/
-│   │   │   ├── MetricsRibbon.tsx
-│   │   │   ├── QueueVisualizer.tsx
-│   │   │   ├── WorkerClusterCards.tsx
-│   │   │   ├── TTFTLatencyChart.tsx
-│   │   │   └── LLMPlayground.tsx
-│   │   ├── App.tsx
-│   │   └── types.ts
-│   ├── package.json
-│   └── tsconfig.json
+│   ├── cluster/          # WorkerNode, ClusterRegistry, retries, SSE client, membership store
+│   ├── proxy/            # HTTP validation, admission control, SSE streamer, CORS
+│   ├── router/           # FNV-1a prefix hashing & consistent hash ring
+│   ├── scheduler/        # Bounded priority queue & continuous dynamic batcher
+│   └── telemetry/        # Thread-safe metrics snapshots & SSE metrics stream
+├── web/                  # Vite + React + TypeScript observability console (+ Dockerfile, nginx.conf)
+├── scripts/
+│   └── smoke.sh          # End-to-end smoke check against the Docker Compose stack
 ├── test/
-│   ├── batcher_benchmark_test.go   # Benchmarks Immediate vs Dynamic Batching (TTFT vs Throughput)
-│   └── load_test.go                # High concurrency simulation (1,000+ QPS synthetic burst)
-├── Makefile
-└── README.md
+│   ├── integration_test.go
+│   ├── batcher_benchmark_test.go
+│   └── load_test.go
+├── Dockerfile            # Multi-stage static Go build (omniserve, membership, mockworker targets)
+├── compose.yml           # Local multi-gateway demo stack
+└── Makefile
 ```
 
 ---
 
-## Step-by-Step Build & Benchmark Instructions
+## Running Without Docker
 
-### 1. Build and Run the Gateway
-
-```bash
-cd omniserve
-go mod tidy
-go run cmd/omniserve/main.go
-```
-
-The gateway starts on port `:8081` (avoiding port `:8080` from VektorDB) with 3 mock/local worker backends pre-initialized (`Worker-1`, `Worker-2`, `Worker-3`).
-
-### 2. Run the Benchmark Suite Locally
+### Build All Binaries
 
 ```bash
-go test -v -bench=. -benchmem ./test/...
+make build-all
 ```
 
-This runs the comprehensive simulation and benchmark suite:
-- **Batching Tradeoff**: Compares no-batching baseline against 10ms dynamic batching.
-- **TTFT under load**: Simulates 1,500 concurrent streaming requests and records median and p99 Time-To-First-Token.
-- **Heap Churn**: Measures allocation count using `sync.Pool` byte buffers versus standard string formatting.
-- **Backpressure & Failover**: Verifies HTTP 429 drops when queue is full and verifies re-hashing when a node trips.
-
-### 3. Launch the Observability Dashboard
+### Option A: Single-Process Mock Fallback
 
 ```bash
-cd web
-npm install
-npm run dev -- --port 5175
+./bin/omniserve -port=8081 -workers=3
 ```
 
-Open [http://localhost:5175](http://localhost:5175) to interact with the real-time queue visualizer, worker heatmap, and token streaming playground.
+### Option B: Explicit Static HTTP Workers
+
+```bash
+./bin/mockworker -id=Worker-1 -addr=:9001 &
+./bin/mockworker -id=Worker-2 -addr=:9002 &
+./bin/omniserve -port=8081 \
+  -worker-urls=http://127.0.0.1:9001,http://127.0.0.1:9002 \
+  -max-attempts=2 \
+  -inference-timeout=15s
+```
+
+### Key Gateway Flags (`./bin/omniserve -h`)
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `-port` | `8081` | HTTP listen port |
+| `-batch-size` | `16` | Maximum dynamic batch size |
+| `-batch-timeout-ms` | `10` | Dynamic batch collection window (ms) |
+| `-queue-capacity` | `2048` | Bounded queue capacity (`429` when full) |
+| `-workers` | `3` | Internal mock workers when neither `-worker-urls` nor `-membership-url` is set |
+| `-worker-urls` | `""` | Comma-separated static HTTP/SSE worker URLs |
+| `-worker-max-concurrent` | `64` | Per-worker concurrency cap in `-worker-urls` mode |
+| `-membership-url` | `""` | Single-node HTTP membership control-plane URL |
+| `-membership-token` | `""` | Optional bearer token (falls back to `OMNISERVE_MEMBERSHIP_TOKEN`) |
+| `-request-timeout` | `0` | Optional per-request gateway timeout (`0` disables) |
+| `-inference-timeout` | `30s` | Per-attempt upstream inference timeout |
+| `-max-inflight` | `0` | Optional gateway-wide admission limit (`0` disables) |
+| `-max-attempts` | `1` | Maximum upstream attempts including initial attempt (`1` disables retries) |
+| `-shutdown-timeout` | `10s` | Shared graceful shutdown deadline |
+
+### Verification & Benchmarks
+
+```bash
+go vet ./...
+make test      # go test -race -count=1 ./...
+make bench     # go test -v -bench=. -benchmem ./test/...
+```
+
+### Frontend Dev Server
+
+```bash
+make web-install
+make web-dev   # http://localhost:5175 (proxies /v1, /api, /health to localhost:8081)
+```
 
 ---
 
-## OpenAI-Compatible API Usage
+## HTTP API Reference
 
-### Streaming Chat Completion
+### Gateway (`:8081`, `:8082`)
+- `GET /health` — liveness response
+- `POST /v1/chat/completions` — OpenAI-compatible JSON and SSE streaming (`stream: true`)
+  - Optional headers: `X-Routing-Strategy` (`prefix-hash`, `round-robin`, `least-loaded`), `X-Priority: high`
+- `GET /api/v1/metrics` — telemetry JSON snapshot
+- `GET /api/v1/stream/metrics` — telemetry SSE stream
+- `GET /api/v1/workers` — worker snapshot list (including `draining` and circuit-breaker state)
+- `POST /api/v1/workers/toggle-failure` — simulate worker failure/recovery (`{"worker_id":"Worker-1","fail":true}`)
+- `POST /api/v1/config/batcher` — update batcher config (`max_batch_size`, `batch_timeout_ms`)
 
-```bash
-curl -X POST http://localhost:8081/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -H "X-Routing-Strategy: prefix-hash" \
-  -d '{
-    "model": "omniserve-llama-3",
-    "messages": [
-      {"role": "system", "content": "You are a distributed systems expert."},
-      {"role": "user", "content": "Explain consistent hashing."}
-    ],
-    "stream": true,
-    "max_tokens": 64
-  }'
-```
+### Membership Control Plane (`:8090`)
+- `GET /health` — control-plane status and current `epoch`
+- `GET /v1/membership/members` — list members with monotonic `revision` and `epoch`
+- `PUT /v1/membership/members/{id}` — register/update member (`{"url":"...","max_concurrent":64,"is_mock":false,"draining":false}`)
+- `POST /v1/membership/members/{id}/drain` — toggle draining state (`{"draining":true}`)
+- `DELETE /v1/membership/members/{id}` — remove member
+- `GET /v1/membership/watch?since=<rev>` — SSE watch stream (returns HTTP `410` if compacted)
 
-### Telemetry JSON Snapshot
-
-```bash
-curl http://localhost:8081/api/v1/metrics
-```
-
-### Real-Time Telemetry SSE Stream
-
-```bash
-curl -N http://localhost:8081/api/v1/stream/metrics
-```
+### Synthetic Worker (`:9001`, `:9002`)
+- `GET /health` — returns `200` (`"synthetic": true`) or `503` when in simulated failure mode
+- `POST /v1/chat/completions` — synthetic JSON and SSE responses
+- `POST /admin/fail` — toggle simulated failure mode (`{"fail":true}`)

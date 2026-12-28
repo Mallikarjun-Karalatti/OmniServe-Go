@@ -1,0 +1,130 @@
+services:
+  membership:
+    build:
+      context: .
+      target: membership
+    command:
+      - -addr=:8090
+      - -seed-workers=Worker-1=http://worker-1:9001,Worker-2=http://worker-2:9002
+      - -seed-max-concurrent=64
+    environment:
+      OMNISERVE_MEMBERSHIP_TOKEN: "${OMNISERVE_MEMBERSHIP_TOKEN:-}"
+    ports:
+      - "127.0.0.1:8090:8090"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8090/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 2s
+
+  worker-1:
+    build:
+      context: .
+      target: mockworker
+    command:
+      - -id=Worker-1
+      - -addr=:9001
+      - -ttft-ms=15
+      - -token-ms=10
+    ports:
+      - "127.0.0.1:9001:9001"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9001/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 2s
+
+  worker-2:
+    build:
+      context: .
+      target: mockworker
+    command:
+      - -id=Worker-2
+      - -addr=:9002
+      - -ttft-ms=15
+      - -token-ms=10
+    ports:
+      - "127.0.0.1:9002:9002"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9002/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 2s
+
+  gateway-1:
+    build:
+      context: .
+      target: omniserve
+    command:
+      - -port=8081
+      - -membership-url=http://membership:8090
+      - -max-attempts=2
+      - -inference-timeout=15s
+      - -batch-size=16
+      - -batch-timeout-ms=10
+      - -queue-capacity=2048
+    environment:
+      OMNISERVE_MEMBERSHIP_TOKEN: "${OMNISERVE_MEMBERSHIP_TOKEN:-}"
+    ports:
+      - "127.0.0.1:8081:8081"
+    depends_on:
+      membership:
+        condition: service_healthy
+      worker-1:
+        condition: service_healthy
+      worker-2:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8081/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 2s
+
+  gateway-2:
+    build:
+      context: .
+      target: omniserve
+    command:
+      - -port=8082
+      - -membership-url=http://membership:8090
+      - -max-attempts=2
+      - -inference-timeout=15s
+      - -batch-size=16
+      - -batch-timeout-ms=10
+      - -queue-capacity=2048
+    environment:
+      OMNISERVE_MEMBERSHIP_TOKEN: "${OMNISERVE_MEMBERSHIP_TOKEN:-}"
+    ports:
+      - "127.0.0.1:8082:8082"
+    depends_on:
+      membership:
+        condition: service_healthy
+      worker-1:
+        condition: service_healthy
+      worker-2:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8082/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 2s
+
+  web:
+    build:
+      context: ./web
+    ports:
+      - "127.0.0.1:5175:5175"
+    depends_on:
+      gateway-1:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:5175/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 2s
