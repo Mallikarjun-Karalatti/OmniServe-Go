@@ -13,6 +13,9 @@ var (
 	// ErrRevisionCompacted indicates the requested watch revision is no longer
 	// available in store history and the caller must perform a full List resync.
 	ErrRevisionCompacted = errors.New("membership revision compacted; full resync required")
+	// ErrEpochChanged indicates the membership store restarted with a new epoch
+	// and the caller must perform an explicit epoch reset and full List snapshot.
+	ErrEpochChanged = errors.New("membership store epoch changed; full resync required")
 	// ErrRegistryStopped is returned when starting membership sync on a stopped registry.
 	ErrRegistryStopped = errors.New("cluster registry stopped")
 	// ErrSyncAlreadyRunning is returned when StartMembershipSync is called more than once.
