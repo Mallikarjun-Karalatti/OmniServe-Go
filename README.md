@@ -73,33 +73,53 @@ sum(rate(omniserve_kv_cache_hits_total[1m]))
 
 ## Architecture Overview
 
+```mermaid
+flowchart TB
+    Client["Client / curl"] --> GW1["gateway-1 :8081"]
+    Client --> GW2["gateway-2 :8082"]
+    Web["web dashboard :5175 (nginx)"] -->|"/v1, /api, /health"| GW1
+
+    subgraph GW1Core["Gateway Pipeline (identical in gateway-2)"]
+        direction LR
+        Val["Validation & Limits"] --> Adm["Admission (429)"]
+        Adm --> Q["Bounded Priority Queue"]
+        Q --> B["Dynamic Batcher (sync.Pool)"]
+        B --> R["FNV-1a Hash Ring + Breaker"]
+    end
+
+    GW1 -.-> GW1Core
+    GW1 <-->|"SSE watch + snapshot sync"| Mem["membership :8090 (single-node HTTP)"]
+    GW2 <-->|"SSE watch + snapshot sync"| Mem
+
+    GW1 --> W1["worker-1 :9001 (synthetic HTTP/SSE)"]
+    GW1 --> W2["worker-2 :9002 (synthetic HTTP/SSE)"]
+    GW2 --> W1
+    GW2 --> W2
+
+    Prom["Prometheus :9090 (optional profile)"] -->|"/metrics scrape (5s)"| GW1
+    Prom -->|"/metrics scrape (5s)"| GW2
+    Graf["Grafana :3000 (optional profile)"] --> Prom
 ```
-                                  Client / Dashboard (:5175)
-                                              │
-                       ┌──────────────────────┴──────────────────────┐
-                       ▼                                             ▼
-            ┌─────────────────────┐                       ┌─────────────────────┐
-            │   gateway-1 (:8081) │                       │   gateway-2 (:8082) │
-            │  • Validation/limits│                       │  • Validation/limits│
-            │  • Admission (429)  │                       │  • Admission (429)  │
-            │  • Bounded Queue    │                       │  • Bounded Queue    │
-            │  • Dynamic Batcher  │                       │  • Dynamic Batcher  │
-            │  • Hash Ring + CB   │                       │  • Hash Ring + CB   │
-            └──────────┬──────────┘                       └──────────┬──────────┘
-                       │         SSE watch + snapshot sync           │
-                       └──────────────────┬──────────────────────────┘
-                                          ▼
-                               ┌─────────────────────┐
-                               │  membership (:8090) │
-                               │  single-node HTTP   │
-                               └─────────────────────┘
-                                          │
-                       ┌──────────────────┴──────────────────┐
-                       ▼                                     ▼
-            ┌─────────────────────┐               ┌─────────────────────┐
-            │   worker-1 (:9001)  │               │   worker-2 (:9002)  │
-            │  synthetic HTTP/SSE │               │  synthetic HTTP/SSE │
-            └─────────────────────┘               └─────────────────────┘
+
+### Live Demo Walkthrough (4 Stages)
+
+```bash
+# 1. Start the multi-gateway stack + Prometheus/Grafana
+docker compose --profile observability up --build -d --wait
+
+# 2. Verify health, membership sync, JSON, SSE [DONE], failover, and dynamic add/remove
+make docker-smoke
+
+# 3. Inspect live Prometheus metrics on gateway-1
+curl -s http://127.0.0.1:8081/metrics | grep -E '^omniserve_(request_outcomes|worker_state|membership_last_revision)'
+
+# 4. Trigger a simulated worker failure and verify failover + recovery
+curl -s -X POST http://127.0.0.1:9001/admin/fail -H "Content-Type: application/json" -d '{"fail":true}'
+curl -s -X POST http://127.0.0.1:8081/v1/chat/completions -H "Content-Type: application/json" \
+  -d '{"model":"synthetic-demo-model","messages":[{"role":"user","content":"failover"}],"stream":false,"max_tokens":4}'
+curl -s -X POST http://127.0.0.1:9001/admin/fail -H "Content-Type: application/json" -d '{"fail":false}'
+
+# Open Dashboard: http://localhost:5175 | Grafana: http://localhost:3000 | Prometheus: http://localhost:9090
 ```
 
 ### Key Implemented Capabilities
@@ -117,25 +137,34 @@ sum(rate(omniserve_kv_cache_hits_total[1m]))
 
 ```
 .
+├── .github/
+│   ├── workflows/
+│   │   └── ci.yml        # Go, web, and Docker Compose + observability smoke CI
+│   └── dependabot.yml    # Monthly minor/patch updates (semver-major ignored)
 ├── cmd/
 │   ├── omniserve/        # Gateway daemon & graceful shutdown
 │   ├── membership/       # Single-node HTTP/SSE membership control plane
 │   └── mockworker/       # Synthetic OpenAI-compatible HTTP/SSE worker
+├── deploy/
+│   ├── prometheus/       # Scrape config for gateway-1 and gateway-2
+│   └── grafana/          # Provisioned datasource + overview dashboard JSON
 ├── internal/
 │   ├── cluster/          # WorkerNode, ClusterRegistry, retries, SSE client, membership store
 │   ├── proxy/            # HTTP validation, admission control, SSE streamer, CORS
 │   ├── router/           # FNV-1a prefix hashing & consistent hash ring
 │   ├── scheduler/        # Bounded priority queue & continuous dynamic batcher
-│   └── telemetry/        # Thread-safe metrics snapshots & SSE metrics stream
+│   └── telemetry/        # MetricsCollector, snapshots, SSE stream & Prometheus exporter (prometheus.go)
 ├── web/                  # Vite + React + TypeScript observability console (+ Dockerfile, nginx.conf)
 ├── scripts/
 │   └── smoke.sh          # End-to-end smoke check against the Docker Compose stack
 ├── test/
-│   ├── integration_test.go
-│   ├── batcher_benchmark_test.go
-│   └── load_test.go
+│   ├── integration_test.go       # End-to-end loopback HTTP gateway tests
+│   ├── cluster_process_test.go   # Cross-process membership sync & compaction tests
+│   ├── batcher_benchmark_test.go # Direct forwarding, dynamic batching, routing & pool benchmarks
+│   ├── perf_benchmark_test.go    # Filtered ring, TTFT, KV cache, buffer cap & proxy benchmarks
+│   └── load_test.go              # Concurrent burst, backpressure & failover tests
 ├── Dockerfile            # Multi-stage static Go build (omniserve, membership, mockworker targets)
-├── compose.yml           # Local multi-gateway demo stack
+├── compose.yml           # Local multi-gateway demo stack (+ optional observability profile)
 └── Makefile
 ```
 
@@ -196,13 +225,13 @@ make bench     # go test -v -bench=. -benchmem ./test/...
 
 ### Continuous Integration
 
-GitHub Actions (`.github/workflows/ci.yml`) runs on pull requests and pushes to `main` (and manual `workflow_dispatch`) with `permissions: contents: read` and no repository secrets:
+GitHub Actions (`.github/workflows/ci.yml`, using `actions/*@v7`) runs on pull requests and pushes to `main` (and manual `workflow_dispatch`) with `permissions: contents: read` and no repository secrets:
 
 - **`go`**: checks `gofmt`, runs `go vet ./...`, `go test -race -count=1 ./...`, `make build-all`, and a `-benchtime=1x` benchmark smoke check (Go version read from `go.mod`, `cache: false` because `go.mod` is pure stdlib).
-- **`web`**: builds the React/Vite dashboard with Node 22 (`npm ci && npm run build`).
+- **`web`**: builds the React/Vite dashboard with **Node 22** (`npm ci && npm run build`). Note: `web/Dockerfile` builds the container image with **`node:26-alpine`** and serves static assets via **`nginx:1.31-alpine`** (Go binaries run on **`alpine:3.25`**).
 - **`docker-smoke`**: validates default and `observability` Compose configs plus the Grafana dashboard JSON, boots the Compose stack with healthchecks, runs `./scripts/smoke.sh`, starts Prometheus/Grafana and checks `/-/ready` and `/api/health`, dumps logs on failure, and always tears down with `docker compose --profile observability down -v --remove-orphans`.
 
-Dependabot (`.github/dependabot.yml`) checks `github-actions`, `npm` (`/web`), and `docker` (`/` and `/web`) monthly.
+Dependabot (`.github/dependabot.yml`) checks `github-actions`, `npm` (`/web`), and `docker` (`/` and `/web`) monthly, ignoring `version-update:semver-major` so breaking major upgrades are performed deliberately.
 
 #### Local Gateway Microbenchmarks (Synthetic / Mock Workers)
 
@@ -243,7 +272,7 @@ make web-dev   # http://localhost:5175 (proxies /v1, /api, /health to localhost:
 - `GET /health` — liveness response
 - `GET /metrics` — Prometheus text exposition metrics (`0.0.4`)
 - `POST /v1/chat/completions` — OpenAI-compatible JSON and SSE streaming (`stream: true`)
-  - Optional headers: `X-Routing-Strategy` (`prefix-hash`, `round-robin`, `least-loaded`), `X-Priority: high`
+  - Optional headers: `X-Routing-Strategy` (`prefix-hash`, `round-robin`, `random`), `X-Priority: high`
 - `GET /api/v1/metrics` — telemetry JSON snapshot
 - `GET /api/v1/stream/metrics` — telemetry SSE stream
 - `GET /api/v1/workers` — worker snapshot list (including `draining` and circuit-breaker state)
