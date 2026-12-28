@@ -1123,3 +1123,424 @@ func TestDynamicBatcherShutdownDrainsWithoutExceedingMaxInFlight(t *testing.T) {
 		t.Fatalf("expected maxActive=2 during drain, got %d", got)
 	}
 }
+
+func TestDynamicBatcherShutdownBeforeStartAndNilContext(t *testing.T) {
+	q := NewBoundedQueue(4, nil)
+	b := NewDynamicBatcher(q, BatchConfig{MaxBatchSize: 2, BatchTimeout: 5 * time.Millisecond}, nil, nil)
+	if err := b.Shutdown(nil); err != nil {
+		t.Fatalf("expected nil on Shutdown before Start, got %v", err)
+	}
+	if err := b.Shutdown(context.Background()); err != nil {
+		t.Fatalf("expected nil on repeated Shutdown, got %v", err)
+	}
+	b.Start(context.Background())
+	if err := b.Shutdown(context.Background()); err != nil {
+		t.Fatalf("expected nil on Shutdown after no-op Start, got %v", err)
+	}
+}
+
+func TestDynamicBatcherShutdownDrainsWithinDeadline(t *testing.T) {
+	metrics := telemetry.NewMetricsCollector()
+	q := NewBoundedQueue(16, metrics)
+	var sawCancelled atomic.Bool
+	var completed atomic.Int64
+
+	b := NewDynamicBatcher(q, BatchConfig{MaxBatchSize: 2, BatchTimeout: 50 * time.Millisecond, MaxInFlightBatches: 2},
+		func(ctx context.Context, batch []*Request) error {
+			if ctx.Err() != nil {
+				sawCancelled.Store(true)
+			}
+			for _, req := range batch {
+				completed.Add(1)
+				metrics.DecActiveRequests(true)
+				req.CloseResponse()
+			}
+			return nil
+		}, metrics)
+
+	b.Start(context.Background())
+	for i := 0; i < 6; i++ {
+		metrics.IncActiveRequests()
+		if err := q.Push(&Request{ID: fmt.Sprintf("grace-%d", i), ResponseChan: make(chan StreamChunk, 1), Context: context.Background()}); err != nil {
+			t.Fatalf("push %d failed: %v", i, err)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := b.Shutdown(ctx); err != nil {
+		t.Fatalf("expected clean Shutdown within deadline, got %v", err)
+	}
+	if sawCancelled.Load() {
+		t.Fatal("expected live dispatchCtx during graceful drain before deadline")
+	}
+	if got := completed.Load(); got != 6 {
+		t.Fatalf("expected 6 completed requests, got %d", got)
+	}
+	if metrics.Snapshot().ActiveRequests != 0 {
+		t.Fatalf("expected ActiveRequests=0, got %d", metrics.Snapshot().ActiveRequests)
+	}
+}
+
+func TestDynamicBatcherShutdownDeadlineCancelsInFlight(t *testing.T) {
+	metrics := telemetry.NewMetricsCollector()
+	q := NewBoundedQueue(8, metrics)
+	started := make(chan struct{}, 1)
+	cancelled := make(chan struct{}, 1)
+
+	b := NewDynamicBatcher(q, BatchConfig{MaxBatchSize: 1, BatchTimeout: 5 * time.Millisecond, MaxInFlightBatches: 1},
+		func(ctx context.Context, batch []*Request) error {
+			started <- struct{}{}
+			<-ctx.Done()
+			cancelled <- struct{}{}
+			for _, req := range batch {
+				metrics.DecActiveRequests(false)
+				req.CloseResponse()
+			}
+			return nil
+		}, metrics)
+
+	b.Start(context.Background())
+	metrics.IncActiveRequests()
+	req := &Request{ID: "inflight", ResponseChan: make(chan StreamChunk, 1), Context: context.Background()}
+	if err := q.Push(req); err != nil {
+		t.Fatalf("push failed: %v", err)
+	}
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("handler never started")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	err := b.Shutdown(ctx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+
+	select {
+	case <-cancelled:
+	case <-time.After(time.Second):
+		t.Fatal("in-flight handler did not observe dispatchCtx cancellation")
+	}
+	if _, ok := <-req.ResponseChan; ok {
+		t.Fatal("expected ResponseChan closed after cancellation")
+	}
+	b.Stop()
+	if metrics.Snapshot().ActiveRequests != 0 {
+		t.Fatalf("expected ActiveRequests=0, got %d", metrics.Snapshot().ActiveRequests)
+	}
+}
+
+func TestDynamicBatcherShutdownFullSemaphoreAndStuckHandlerCleansQueue(t *testing.T) {
+	metrics := telemetry.NewMetricsCollector()
+	q := NewBoundedQueue(16, metrics)
+	stuckStarted := make(chan struct{}, 1)
+	releaseStuck := make(chan struct{})
+	defer func() {
+		select {
+		case <-releaseStuck:
+		default:
+			close(releaseStuck)
+		}
+	}()
+
+	var callNum atomic.Int64
+	cleaned := make(chan string, 8)
+	var cleanedWithCancelled atomic.Int64
+
+	b := NewDynamicBatcher(q, BatchConfig{MaxBatchSize: 2, BatchTimeout: 5 * time.Millisecond, MaxInFlightBatches: 1},
+		func(ctx context.Context, batch []*Request) error {
+			if callNum.Add(1) == 1 {
+				// First handler deliberately ignores ctx.Done() and holds the sole semaphore slot.
+				stuckStarted <- struct{}{}
+				<-releaseStuck
+				for _, req := range batch {
+					metrics.DecActiveRequests(false)
+					req.CloseResponse()
+				}
+				return nil
+			}
+			// Subsequent cleanup batches must receive a cancelled dispatchCtx synchronously.
+			if ctx.Err() != nil {
+				cleanedWithCancelled.Add(int64(len(batch)))
+			}
+			for _, req := range batch {
+				metrics.DecActiveRequests(false)
+				req.CloseResponse()
+				cleaned <- req.ID
+			}
+			return nil
+		}, metrics)
+
+	b.Start(context.Background())
+
+	// Push first request to occupy the sole semaphore slot.
+	metrics.IncActiveRequests()
+	r0 := &Request{ID: "stuck-0", ResponseChan: make(chan StreamChunk, 1), Context: context.Background()}
+	if err := q.Push(r0); err != nil {
+		t.Fatalf("push r0 failed: %v", err)
+	}
+
+	select {
+	case <-stuckStarted:
+	case <-time.After(time.Second):
+		t.Fatal("stuck handler never started")
+	}
+
+	// Push 3 more requests that remain queued behind the full semaphore.
+	queuedReqs := make([]*Request, 3)
+	for i := range queuedReqs {
+		metrics.IncActiveRequests()
+		queuedReqs[i] = &Request{
+			ID:           fmt.Sprintf("queued-%d", i+1),
+			ResponseChan: make(chan StreamChunk, 1),
+			Context:      context.Background(),
+		}
+		if err := q.Push(queuedReqs[i]); err != nil {
+			t.Fatalf("push queued-%d failed: %v", i+1, err)
+		}
+	}
+
+	// Shutdown must return promptly with DeadlineExceeded even though handler 1 ignores cancellation.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if err := b.Shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+
+	// Remaining queued requests must still be cleaned up with cancelled ctx while handler 1 is stuck.
+	for i := 0; i < len(queuedReqs); i++ {
+		select {
+		case <-cleaned:
+		case <-time.After(time.Second):
+			t.Fatalf("queued request %d was stranded behind full semaphore", i+1)
+		}
+	}
+	if got := cleanedWithCancelled.Load(); got != int64(len(queuedReqs)) {
+		t.Fatalf("expected %d queued items cleaned with cancelled ctx, got %d", len(queuedReqs), got)
+	}
+	for _, r := range queuedReqs {
+		if _, ok := <-r.ResponseChan; ok {
+			t.Fatalf("expected ResponseChan closed for %s", r.ID)
+		}
+	}
+
+	// Release stuck handler and finish Stop cleanly.
+	close(releaseStuck)
+	b.Stop()
+	if metrics.Snapshot().ActiveRequests != 0 {
+		t.Fatalf("expected ActiveRequests=0 after full cleanup, got %d", metrics.Snapshot().ActiveRequests)
+	}
+	if q.Len() != 0 {
+		t.Fatalf("expected empty queue, got %d", q.Len())
+	}
+}
+
+func TestDynamicBatcherConcurrentShutdownAndStop(t *testing.T) {
+	q := NewBoundedQueue(8, nil)
+	started := make(chan struct{}, 1)
+	cancelled := make(chan struct{}, 1)
+	release := make(chan struct{})
+
+	b := NewDynamicBatcher(q, BatchConfig{MaxBatchSize: 1, BatchTimeout: 5 * time.Millisecond, MaxInFlightBatches: 1},
+		func(ctx context.Context, batch []*Request) error {
+			started <- struct{}{}
+			<-ctx.Done()
+			cancelled <- struct{}{}
+			<-release
+			for _, req := range batch {
+				req.CloseResponse()
+			}
+			return nil
+		}, nil)
+
+	b.Start(context.Background())
+	if err := q.Push(&Request{ID: "mixed", ResponseChan: make(chan StreamChunk, 1), Context: context.Background()}); err != nil {
+		t.Fatalf("push failed: %v", err)
+	}
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("handler never started")
+	}
+
+	shortErr := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+		defer cancel()
+		shortErr <- b.Shutdown(ctx)
+	}()
+
+	stopDone := make(chan struct{})
+	go func() {
+		defer close(stopDone)
+		b.Stop()
+	}()
+
+	longDone := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		longDone <- b.Shutdown(ctx)
+	}()
+
+	select {
+	case err := <-shortErr:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected short Shutdown to return DeadlineExceeded, got %v", err)
+		}
+	case <-time.After(time.Second):
+		close(release)
+		t.Fatal("short Shutdown did not return promptly")
+	}
+
+	select {
+	case <-cancelled:
+	case <-time.After(time.Second):
+		close(release)
+		t.Fatal("handler did not receive cancellation from short Shutdown")
+	}
+
+	// Stop and long Shutdown must remain blocked until handler actually exits.
+	select {
+	case <-stopDone:
+		close(release)
+		t.Fatal("Stop returned before handler finished")
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case <-stopDone:
+	case <-time.After(time.Second):
+		t.Fatal("Stop did not return after handler exited")
+	}
+	select {
+	case err := <-longDone:
+		if err != nil {
+			t.Fatalf("expected long Shutdown nil, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("long Shutdown did not return after handler exited")
+	}
+}
+
+func TestDynamicBatcherDrainRemainingRechecksCancelAfterSemAcquire(t *testing.T) {
+	t.Run("cancelled context with available semaphore cleans up synchronously without holding slot", func(t *testing.T) {
+		q := NewBoundedQueue(4, nil)
+		var b *DynamicBatcher
+		var handled atomic.Int64
+		var sawCancelled bool
+		var slotLenDuringHandler int
+
+		b = NewDynamicBatcher(q, BatchConfig{
+			MaxBatchSize:       1,
+			BatchTimeout:       5 * time.Millisecond,
+			MaxInFlightBatches: 1,
+		}, func(ctx context.Context, batch []*Request) error {
+			handled.Add(int64(len(batch)))
+			sawCancelled = ctx.Err() != nil
+			slotLenDuringHandler = len(b.sem)
+			for _, req := range batch {
+				req.CloseResponse()
+			}
+			return nil
+		}, nil)
+
+		b.dispatchCtx, b.dispatchCancel = context.WithCancel(context.Background())
+		b.dispatchCancel()
+
+		req := &Request{ID: "precancelled", ResponseChan: make(chan StreamChunk, 1), Context: context.Background()}
+		if err := q.Push(req); err != nil {
+			t.Fatalf("push failed: %v", err)
+		}
+
+		// Semaphore is free, but cancellation must still bypass async dispatch and
+		// run synchronously with no slot held.
+		b.drainRemaining()
+		if handled.Load() != 1 || !sawCancelled {
+			t.Fatalf("expected 1 cancelled synchronous cleanup, got handled=%d sawCancelled=%v", handled.Load(), sawCancelled)
+		}
+		if slotLenDuringHandler != 0 {
+			t.Fatalf("expected len(sem)=0 during synchronous cleanup, got %d", slotLenDuringHandler)
+		}
+		if len(b.sem) != 0 {
+			t.Fatalf("expected empty semaphore after drain, got %d", len(b.sem))
+		}
+		if _, ok := <-req.ResponseChan; ok {
+			t.Fatal("expected ResponseChan closed")
+		}
+	})
+
+	t.Run("concurrent semaphore release and cancel never leaks slot or drops request", func(t *testing.T) {
+		// Repeat across many iterations so Go's pseudo-random select hits both cases
+		// when b.sem availability and dispatchCtx cancellation become ready together.
+		for iter := 0; iter < 100; iter++ {
+			q := NewBoundedQueue(4, nil)
+			var handled atomic.Int64
+			b := NewDynamicBatcher(q, BatchConfig{
+				MaxBatchSize:       1,
+				BatchTimeout:       5 * time.Millisecond,
+				MaxInFlightBatches: 1,
+			}, func(ctx context.Context, batch []*Request) error {
+				handled.Add(int64(len(batch)))
+				for _, req := range batch {
+					req.CloseResponse()
+				}
+				return nil
+			}, nil)
+
+			b.dispatchCtx, b.dispatchCancel = context.WithCancel(context.Background())
+			req := &Request{ID: "race-req", ResponseChan: make(chan StreamChunk, 1), Context: context.Background()}
+			if err := q.Push(req); err != nil {
+				t.Fatalf("iter %d: push failed: %v", iter, err)
+			}
+
+			// Hold the sole semaphore slot so drainRemaining enters the select.
+			b.sem <- struct{}{}
+			drainDone := make(chan struct{})
+			go func() {
+				defer close(drainDone)
+				b.drainRemaining()
+			}()
+
+			// Release the slot and cancel dispatchCtx together behind a barrier.
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				<-b.sem
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				b.dispatchCancel()
+			}()
+			close(start)
+
+			select {
+			case <-drainDone:
+			case <-time.After(time.Second):
+				t.Fatalf("iter %d: drainRemaining did not complete", iter)
+			}
+			wg.Wait()
+			b.dispatchWG.Wait()
+
+			if len(b.sem) != 0 {
+				t.Fatalf("iter %d: expected semaphore empty after drain, got len=%d", iter, len(b.sem))
+			}
+			if handled.Load() != 1 {
+				t.Fatalf("iter %d: expected request handled exactly once, got %d", iter, handled.Load())
+			}
+			if _, ok := <-req.ResponseChan; ok {
+				t.Fatalf("iter %d: expected ResponseChan closed", iter)
+			}
+		}
+	})
+}
