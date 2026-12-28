@@ -3457,3 +3457,198 @@ func TestClusterRegistrySetMaxConnsPerHost(t *testing.T) {
 		t.Fatalf("expected negative MaxConnsPerHost clamped to 0, got %d", tr2.MaxConnsPerHost)
 	}
 }
+
+func TestClusterRegistryTryRegisterWorkerValidationAndDeduplication(t *testing.T) {
+	ring := router.NewHashRing(16)
+	reg := NewClusterRegistry(ring, telemetry.NewMetricsCollector())
+
+	// Nil and blank IDs must fail with ErrInvalidWorker without mutating state.
+	for _, invalid := range []*WorkerNode{
+		nil,
+		{WorkerID: "", URL: "http://127.0.0.1:9001", Breaker: NewCircuitBreaker(5)},
+		{WorkerID: "   \t\n", URL: "http://127.0.0.1:9001", Breaker: NewCircuitBreaker(5)},
+	} {
+		if err := reg.TryRegisterWorker(invalid); !errors.Is(err, ErrInvalidWorker) {
+			t.Fatalf("expected ErrInvalidWorker for %+v, got %v", invalid, err)
+		}
+		reg.RegisterWorker(invalid)
+	}
+	if len(reg.GetAllWorkers()) != 0 || len(reg.Snapshots()) != 0 || len(ring.Workers()) != 0 {
+		t.Fatal("expected invalid registrations not to mutate registry or ring")
+	}
+
+	// Valid WorkerID with surrounding whitespace is preserved verbatim (not trimmed).
+	spaced := NewWorkerNode(" Worker-Spaced ", "http://127.0.0.1:9000", 16, false)
+	if err := reg.TryRegisterWorker(spaced); err != nil {
+		t.Fatalf("expected valid spaced ID accepted, got %v", err)
+	}
+	if got, ok := reg.GetWorker(" Worker-Spaced "); !ok || got.WorkerID != " Worker-Spaced " {
+		t.Fatalf("expected verbatim WorkerID preserved, got ok=%v worker=%+v", ok, got)
+	}
+	reg.UnregisterWorker(" Worker-Spaced ")
+
+	// Register Worker-1, then re-register replacement with same ID.
+	w1Old := NewWorkerNode("Worker-1", "http://127.0.0.1:9001", 16, false)
+	w1New := NewWorkerNode("Worker-1", "http://127.0.0.1:9101", 32, false)
+	if err := reg.TryRegisterWorker(w1Old); err != nil {
+		t.Fatalf("register w1Old failed: %v", err)
+	}
+	if err := reg.TryRegisterWorker(w1New); err != nil {
+		t.Fatalf("re-register w1New failed: %v", err)
+	}
+
+	all := reg.GetAllWorkers()
+	if len(all) != 1 || all[0] != w1New || all[0].URL != "http://127.0.0.1:9101" {
+		t.Fatalf("expected single replacement Worker-1 in GetAllWorkers, got %+v", all)
+	}
+	snaps := reg.Snapshots()
+	if len(snaps) != 1 || snaps[0].ID != "Worker-1" || snaps[0].URL != "http://127.0.0.1:9101" {
+		t.Fatalf("expected single replacement Worker-1 in Snapshots, got %+v", snaps)
+	}
+	if rw := ring.Workers(); len(rw) != 1 || rw[0] != "Worker-1" {
+		t.Fatalf("expected single Worker-1 in ring, got %v", rw)
+	}
+	selected, err := reg.SelectWorker(42, "prefix-hash")
+	if err != nil || selected != w1New {
+		t.Fatalf("expected SelectWorker to return replacement pointer, got w=%+v err=%v", selected, err)
+	}
+	rrSelected, err := reg.SelectWorker(42, "round-robin")
+	if err != nil || rrSelected != w1New {
+		t.Fatalf("expected round-robin to return replacement pointer, got w=%+v err=%v", rrSelected, err)
+	}
+}
+
+func TestClusterRegistryUnregisterWorkerEmptyAndUnknown(t *testing.T) {
+	ring := router.NewHashRing(16)
+	reg := NewClusterRegistry(ring, telemetry.NewMetricsCollector())
+
+	// Unregister on empty registry must not panic.
+	reg.UnregisterWorker("")
+	reg.UnregisterWorker("does-not-exist")
+
+	w1 := NewWorkerNode("Worker-1", "http://127.0.0.1:9001", 16, false)
+	w2 := NewWorkerNode("Worker-2", "http://127.0.0.1:9002", 16, false)
+	reg.RegisterWorker(w1)
+	reg.RegisterWorker(w2)
+
+	// Unknown and empty unregister must leave existing membership intact.
+	reg.UnregisterWorker("")
+	reg.UnregisterWorker("Worker-999")
+	if len(reg.GetAllWorkers()) != 2 || len(ring.Workers()) != 2 {
+		t.Fatal("expected unknown/empty unregister to preserve existing workers")
+	}
+
+	// Remove Worker-1 cleanly and repeat removal safely.
+	reg.UnregisterWorker("Worker-1")
+	reg.UnregisterWorker("Worker-1")
+	if _, ok := reg.GetWorker("Worker-1"); ok {
+		t.Fatal("expected Worker-1 removed from map")
+	}
+	all := reg.GetAllWorkers()
+	if len(all) != 1 || all[0].WorkerID != "Worker-2" {
+		t.Fatalf("expected only Worker-2 remaining, got %+v", all)
+	}
+	if rw := ring.Workers(); len(rw) != 1 || rw[0] != "Worker-2" {
+		t.Fatalf("expected only Worker-2 in ring, got %v", rw)
+	}
+
+	// Remove final worker and unregister once more on empty registry.
+	reg.UnregisterWorker("Worker-2")
+	reg.UnregisterWorker("Worker-2")
+	if len(reg.GetAllWorkers()) != 0 || len(reg.Snapshots()) != 0 || len(ring.Workers()) != 0 {
+		t.Fatal("expected empty registry and ring after removing all workers")
+	}
+}
+
+func TestClusterRegistryConcurrentMembershipMutations(t *testing.T) {
+	ring := router.NewHashRing(16)
+	reg := NewClusterRegistry(ring, telemetry.NewMetricsCollector())
+
+	const totalWorkers = 8
+	var wg sync.WaitGroup
+
+	// Concurrent writers registering, replacing, and unregistering workers.
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(gid int) {
+			defer wg.Done()
+			for step := 0; step < 50; step++ {
+				id := fmt.Sprintf("Worker-%d", (gid+step)%totalWorkers)
+				if step%3 == 0 {
+					reg.UnregisterWorker(id)
+					continue
+				}
+				url := fmt.Sprintf("http://127.0.0.1:%d", 9000+gid*100+step)
+				_ = reg.TryRegisterWorker(NewWorkerNode(id, url, 16, false))
+			}
+		}(i)
+	}
+
+	// Concurrent readers inspecting membership and routing.
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(gid int) {
+			defer wg.Done()
+			for step := 0; step < 50; step++ {
+				_ = reg.GetAllWorkers()
+				_ = reg.Snapshots()
+				_, _ = reg.SelectWorker(uint64(gid*100+step), "prefix-hash")
+				_, _ = reg.SelectWorker(uint64(gid*100+step), "round-robin")
+			}
+		}(i)
+	}
+
+	wg.Wait()
+
+	// Verify exact bijection and zero duplicates across map, list, snapshots, and ring.
+	all := reg.GetAllWorkers()
+	snaps := reg.Snapshots()
+	ringWorkers := ring.Workers()
+
+	seenList := make(map[string]int, len(all))
+	for _, w := range all {
+		seenList[w.WorkerID]++
+		if seenList[w.WorkerID] > 1 {
+			t.Fatalf("duplicate worker %s in workerList", w.WorkerID)
+		}
+		if got, ok := reg.GetWorker(w.WorkerID); !ok || got != w {
+			t.Fatalf("map/list mismatch for %s", w.WorkerID)
+		}
+	}
+
+	seenSnaps := make(map[string]int, len(snaps))
+	for _, s := range snaps {
+		seenSnaps[s.ID]++
+		if seenSnaps[s.ID] > 1 {
+			t.Fatalf("duplicate worker %s in Snapshots", s.ID)
+		}
+		if seenList[s.ID] != 1 {
+			t.Fatalf("snapshot contains worker %s missing from workerList", s.ID)
+		}
+	}
+
+	seenRing := make(map[string]int, len(ringWorkers))
+	for _, id := range ringWorkers {
+		seenRing[id]++
+		if seenRing[id] > 1 {
+			t.Fatalf("duplicate worker %s in ring", id)
+		}
+		if seenList[id] != 1 {
+			t.Fatalf("unregistered worker %s remains in ring", id)
+		}
+	}
+
+	if len(seenList) != len(seenSnaps) || len(seenList) != len(seenRing) {
+		t.Fatalf("membership view mismatch: list=%d snaps=%d ring=%d",
+			len(seenList), len(seenSnaps), len(seenRing))
+	}
+
+	// Unregister all workers we ever touched and confirm none remain.
+	for i := 0; i < totalWorkers; i++ {
+		reg.UnregisterWorker(fmt.Sprintf("Worker-%d", i))
+	}
+	if len(reg.GetAllWorkers()) != 0 || len(reg.Snapshots()) != 0 || len(ring.Workers()) != 0 {
+		t.Fatalf("expected empty views after cleanup: list=%d snaps=%d ring=%d",
+			len(reg.GetAllWorkers()), len(reg.Snapshots()), len(ring.Workers()))
+	}
+}

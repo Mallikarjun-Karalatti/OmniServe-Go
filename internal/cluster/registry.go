@@ -205,6 +205,7 @@ func isRetryableUpstreamError(err error, retryTimeout bool) bool {
 var (
 	ErrNoAvailableWorkers        = errors.New("no healthy inference workers available in cluster")
 	ErrWorkerNotFound            = errors.New("worker not found")
+	ErrInvalidWorker             = errors.New("invalid worker")
 	ErrWorkerUnavailable         = errors.New("circuit breaker open / unavailable")
 	ErrWorkerOverloaded          = errors.New("all healthy inference workers are at concurrency capacity")
 	ErrNilResponseChan           = errors.New("request response channel is nil")
@@ -405,23 +406,63 @@ func (c *ClusterRegistry) SetMaxConnsPerHost(n int) {
 	}
 }
 
-// RegisterWorker adds a worker node to the registry and updates the hash ring.
-func (c *ClusterRegistry) RegisterWorker(w *WorkerNode) {
+// TryRegisterWorker validates and registers a worker node in the registry and
+// updates the hash ring. It returns ErrInvalidWorker without acquiring locks or
+// mutating state when w is nil or w.WorkerID is empty/whitespace. Valid IDs are
+// preserved verbatim (not trimmed). Re-registering an existing WorkerID replaces
+// the node in place without creating duplicate list or ring entries.
+func (c *ClusterRegistry) TryRegisterWorker(w *WorkerNode) error {
+	if w == nil || strings.TrimSpace(w.WorkerID) == "" {
+		return ErrInvalidWorker
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	if _, exists := c.workers[w.WorkerID]; exists {
+		c.workers[w.WorkerID] = w
+		for i, existing := range c.workerList {
+			if existing.WorkerID == w.WorkerID {
+				c.workerList[i] = w
+				break
+			}
+		}
+		return nil
+	}
 
 	c.workers[w.WorkerID] = w
 	c.workerList = append(c.workerList, w)
 	c.ring.AddWorker(w.WorkerID)
+	return nil
+}
+
+// RegisterWorker adds a worker node to the registry and updates the hash ring.
+// Invalid registrations (nil worker or blank ID) are safely ignored. Callers
+// that need error feedback should use TryRegisterWorker.
+func (c *ClusterRegistry) RegisterWorker(w *WorkerNode) {
+	_ = c.TryRegisterWorker(w)
 }
 
 // UnregisterWorker removes a worker node and updates the hash ring.
+// Empty and unknown worker IDs are safe no-ops.
 func (c *ClusterRegistry) UnregisterWorker(workerID string) {
+	if workerID == "" {
+		return
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if _, exists := c.workers[workerID]; !exists {
+		return
+	}
+
 	delete(c.workers, workerID)
-	newList := make([]*WorkerNode, 0, len(c.workerList)-1)
+	capHint := len(c.workerList) - 1
+	if capHint < 0 {
+		capHint = 0
+	}
+	newList := make([]*WorkerNode, 0, capHint)
 	for _, w := range c.workerList {
 		if w.WorkerID != workerID {
 			newList = append(newList, w)

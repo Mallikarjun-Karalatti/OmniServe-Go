@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 )
 
@@ -16,12 +17,18 @@ var (
 )
 
 // HashRing implements consistent hashing with virtual nodes for KV-cache affinity.
+//
+// Cross-instance deterministic placement assumes no 64-bit hash collisions or
+// identical membership insertion order; when a virtual-node hash collides with
+// an already-occupied slot, probing deterministically assigns the next free hash
+// for that insertion sequence.
 type HashRing struct {
 	mu           sync.RWMutex
 	vnodeCount   int
-	ring         []uint64          // Sorted slice of virtual node hashes
-	nodeMap      map[uint64]string // Map from virtual node hash to WorkerID
-	workers      map[string]bool   // Set of registered worker IDs
+	ring         []uint64            // Sorted slice of virtual node hashes
+	nodeMap      map[uint64]string   // Map from virtual node hash to WorkerID
+	workers      map[string]bool     // Set of registered worker IDs
+	workerHashes map[string][]uint64 // Actual ring hashes owned by each worker (including probed hashes)
 }
 
 // NewHashRing creates a consistent hash ring with the specified virtual nodes per physical worker.
@@ -30,15 +37,24 @@ func NewHashRing(vnodes int) *HashRing {
 		vnodes = 64
 	}
 	return &HashRing{
-		vnodeCount: vnodes,
-		nodeMap:    make(map[uint64]string),
-		workers:    make(map[string]bool),
-		ring:       make([]uint64, 0),
+		vnodeCount:   vnodes,
+		nodeMap:      make(map[uint64]string),
+		workers:      make(map[string]bool),
+		workerHashes: make(map[string][]uint64),
+		ring:         make([]uint64, 0),
 	}
 }
 
 // AddWorker inserts a physical worker node and its virtual nodes onto the ring.
+// Blank worker IDs and duplicate registrations are safe no-ops. Valid IDs are
+// preserved verbatim (not trimmed). Existing placement is preserved when no
+// collision occurs; collisions probe deterministically without overwriting
+// another worker's slot.
 func (hr *HashRing) AddWorker(workerID string) {
+	if strings.TrimSpace(workerID) == "" {
+		return
+	}
+
 	hr.mu.Lock()
 	defer hr.mu.Unlock()
 
@@ -47,20 +63,34 @@ func (hr *HashRing) AddWorker(workerID string) {
 	}
 	hr.workers[workerID] = true
 
+	owned := make([]uint64, 0, hr.vnodeCount)
 	for i := 0; i < hr.vnodeCount; i++ {
-		vnodeKey := workerID + "#vnode" + strconv.Itoa(i)
-		hash := HashPrefix(vnodeKey)
+		baseKey := workerID + "#vnode" + strconv.Itoa(i)
+		hash := HashPrefix(baseKey)
+		for attempt := 1; ; attempt++ {
+			if _, taken := hr.nodeMap[hash]; !taken {
+				break
+			}
+			hash = HashPrefix(baseKey + "#c" + strconv.Itoa(attempt))
+		}
 		hr.ring = append(hr.ring, hash)
 		hr.nodeMap[hash] = workerID
+		owned = append(owned, hash)
 	}
+	hr.workerHashes[workerID] = owned
 
 	sort.Slice(hr.ring, func(i, j int) bool {
 		return hr.ring[i] < hr.ring[j]
 	})
 }
 
-// RemoveWorker removes a worker and all of its virtual nodes from the ring.
+// RemoveWorker removes a worker and only the virtual node hashes it owns
+// (including any collision-probed hashes). Empty and unknown IDs are safe no-ops.
 func (hr *HashRing) RemoveWorker(workerID string) {
+	if workerID == "" {
+		return
+	}
+
 	hr.mu.Lock()
 	defer hr.mu.Unlock()
 
@@ -69,13 +99,24 @@ func (hr *HashRing) RemoveWorker(workerID string) {
 	}
 	delete(hr.workers, workerID)
 
-	newRing := make([]uint64, 0, len(hr.ring)-hr.vnodeCount)
+	ownedList := hr.workerHashes[workerID]
+	delete(hr.workerHashes, workerID)
+	owned := make(map[uint64]struct{}, len(ownedList))
+	for _, h := range ownedList {
+		owned[h] = struct{}{}
+	}
+
+	capHint := len(hr.ring) - len(owned)
+	if capHint < 0 {
+		capHint = 0
+	}
+	newRing := make([]uint64, 0, capHint)
 	for _, hash := range hr.ring {
-		if hr.nodeMap[hash] == workerID {
+		if _, mine := owned[hash]; mine && hr.nodeMap[hash] == workerID {
 			delete(hr.nodeMap, hash)
-		} else {
-			newRing = append(newRing, hash)
+			continue
 		}
+		newRing = append(newRing, hash)
 	}
 	hr.ring = newRing
 }
