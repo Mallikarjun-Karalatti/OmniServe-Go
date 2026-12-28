@@ -3652,3 +3652,509 @@ func TestClusterRegistryConcurrentMembershipMutations(t *testing.T) {
 			len(reg.GetAllWorkers()), len(reg.Snapshots()), len(ring.Workers()))
 	}
 }
+
+func TestClusterRegistryTryRegisterWorkerURLValidation(t *testing.T) {
+	reg := NewClusterRegistry(router.NewHashRing(16), telemetry.NewMetricsCollector())
+
+	// Valid http/https URLs must be accepted and preserved verbatim.
+	for _, validURL := range []string{
+		"http://127.0.0.1:9001",
+		"https://gpu-worker.internal:8443/v1",
+		"http://worker-1",
+	} {
+		w := NewWorkerNode("W-"+validURL, validURL, 8, false)
+		if err := reg.TryRegisterWorker(w); err != nil {
+			t.Fatalf("expected valid URL %q accepted, got %v", validURL, err)
+		}
+		got, ok := reg.GetWorker(w.WorkerID)
+		if !ok || got.URL != validURL {
+			t.Fatalf("expected URL %q preserved verbatim, got ok=%v url=%q", validURL, ok, got.URL)
+		}
+	}
+
+	// Mock and real workers alike must reject invalid URLs with ErrInvalidWorker.
+	for _, isMock := range []bool{false, true} {
+		for _, badURL := range []string{
+			"",
+			"   ",
+			" http://127.0.0.1:9001",
+			"http://127.0.0.1:9001 ",
+			"ftp://127.0.0.1:9001",
+			"HTTP://127.0.0.1:9001",
+			"/relative/path",
+			"http:///missing-host",
+			"http://:8080",
+			"http://127.0.0.1:abc",
+			"http://127.0.0.1:0",
+			"http://127.0.0.1:70000",
+			"http://bad host",
+			"http://worker:",
+			"http://[::1]:",
+			"http://[::1",
+			"http://[invalid]:8080",
+		} {
+			w := NewWorkerNode("bad-worker", badURL, 8, isMock)
+			if err := reg.TryRegisterWorker(w); !errors.Is(err, ErrInvalidWorker) {
+				t.Fatalf("isMock=%v url=%q: expected ErrInvalidWorker, got %v", isMock, badURL, err)
+			}
+		}
+	}
+	if _, ok := reg.GetWorker("bad-worker"); ok {
+		t.Fatal("invalid URL worker must not be registered")
+	}
+}
+
+func TestClusterRegistryDrainingSelectionPreflightAndRunAttempt(t *testing.T) {
+	t.Run("all routing strategies exclude draining and return ErrNoAvailableWorkers when all draining", func(t *testing.T) {
+		for _, strategy := range []string{"prefix-hash", "round-robin", "random"} {
+			t.Run(strategy, func(t *testing.T) {
+				reg := NewClusterRegistry(router.NewHashRing(16), telemetry.NewMetricsCollector())
+				w1 := NewWorkerNode("Worker-1", "http://127.0.0.1:9001", 8, false)
+				w2 := NewWorkerNode("Worker-2", "http://127.0.0.1:9002", 8, false)
+				reg.RegisterWorker(w1)
+				reg.RegisterWorker(w2)
+
+				if err := reg.SetWorkerDraining("Worker-1", true); err != nil {
+					t.Fatalf("SetWorkerDraining failed: %v", err)
+				}
+				got, err := reg.SelectWorker(42, strategy)
+				if err != nil || got.WorkerID != "Worker-2" {
+					t.Fatalf("expected Worker-2 when Worker-1 draining, got w=%v err=%v", got, err)
+				}
+
+				if err := reg.SetWorkerDraining("Worker-2", true); err != nil {
+					t.Fatalf("SetWorkerDraining w2 failed: %v", err)
+				}
+				if _, err := reg.SelectWorker(42, strategy); !errors.Is(err, ErrNoAvailableWorkers) {
+					t.Fatalf("expected ErrNoAvailableWorkers when all workers draining, got %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("preflight skips draining sibling without burning retry budget", func(t *testing.T) {
+		policy := RetryPolicy{
+			MaxAttempts:     2,
+			BaseBackoff:     time.Millisecond,
+			MaxBackoff:      time.Millisecond,
+			MaxRetryRatio:   0,
+			MinRetryReserve: 1,
+			MaxRetryTokens:  1,
+		}
+		reg, w1, w2, metrics := newTwoWorkerRetryRegistry(t, statusHandler(http.StatusServiceUnavailable, "busy"), okJSONHandler("ok"), policy)
+		prefix := findPrefixForWorker(t, reg, w1.WorkerID)
+		w2.SetDraining(true)
+
+		r1 := &scheduler.Request{ID: "drain-preflight-1", PrefixHash: prefix, Prompt: "hi", ResponseChan: make(chan scheduler.StreamChunk, 4), Context: context.Background()}
+		metrics.IncActiveRequests()
+		reg.ExecuteRequest(context.Background(), r1)
+		c1 := <-r1.ResponseChan
+		var upErr *UpstreamError
+		if !errors.As(c1.Err, &upErr) || upErr.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 without retry when sibling draining, got %+v", c1)
+		}
+		if w2.Snapshot().TotalRequests != 0 {
+			t.Fatal("expected draining w2 never called")
+		}
+
+		// Undrain w2: preserved retry token must now succeed.
+		if err := reg.SetWorkerDraining(w2.WorkerID, false); err != nil {
+			t.Fatalf("undrain w2 failed: %v", err)
+		}
+		r2 := &scheduler.Request{ID: "drain-preflight-2", PrefixHash: prefix, Prompt: "hi", ResponseChan: make(chan scheduler.StreamChunk, 4), Context: context.Background()}
+		metrics.IncActiveRequests()
+		reg.ExecuteRequest(context.Background(), r2)
+		c2 := <-r2.ResponseChan
+		if c2.Err != nil || c2.Content != "ok" {
+			t.Fatalf("expected preserved retry token to succeed on undrained w2, got %+v", c2)
+		}
+		if metrics.Snapshot().ActiveRequests != 0 {
+			t.Fatal("expected global ActiveRequests=0")
+		}
+	})
+
+	t.Run("runAttempt returns ErrWorkerDraining without breaker or KV cache mutation", func(t *testing.T) {
+		srv := httptest.NewServer(okJSONHandler("unreachable"))
+		defer srv.Close()
+
+		reg := NewClusterRegistry(router.NewHashRing(16), telemetry.NewMetricsCollector())
+		w := NewWorkerNode("Worker-1", srv.URL, 8, false)
+		w.SetDraining(true)
+
+		req := &scheduler.Request{ID: "drain-run", PrefixHash: 77, Prompt: "hi", ResponseChan: make(chan scheduler.StreamChunk, 2), Context: context.Background()}
+		emitted := false
+		err := reg.runAttempt(context.Background(), w, req, time.Now(), &emitted)
+		if !errors.Is(err, ErrWorkerDraining) {
+			t.Fatalf("expected ErrWorkerDraining, got %v", err)
+		}
+		if !isRetryableUpstreamError(err, false) {
+			t.Fatal("expected ErrWorkerDraining classified as retryable pre-dispatch error")
+		}
+		if state, fails, _, _ := breakerSnapshot(w.Breaker); state != StateHealthy || fails != 0 {
+			t.Fatalf("expected breaker untouched, got (%s, %d)", state, fails)
+		}
+		if w.Snapshot().ActiveRequests != 0 || w.CheckKVCache(77) {
+			t.Fatal("expected ActiveRequests=0 and KV cache untouched")
+		}
+	})
+
+	t.Run("concurrent DrainWorker and ExecuteRequest balances counters without breaker failures", func(t *testing.T) {
+		policy := DefaultRetryPolicy()
+		policy.MaxAttempts = 2
+		policy.BaseBackoff = time.Millisecond
+		policy.MaxBackoff = time.Millisecond
+		policy.MinRetryReserve = 16
+		policy.MaxRetryTokens = 16
+
+		reg, w1, w2, metrics := newTwoWorkerRetryRegistry(t, okJSONHandler("from-w1"), okJSONHandler("from-w2"), policy)
+		prefix := findPrefixForWorker(t, reg, w1.WorkerID)
+
+		const callers = 16
+		start := make(chan struct{})
+		drainDone := make(chan error, 1)
+		var wg sync.WaitGroup
+		wg.Add(callers)
+
+		for i := 0; i < callers; i++ {
+			go func(id int) {
+				defer wg.Done()
+				<-start
+				req := &scheduler.Request{
+					ID:           fmt.Sprintf("drain-race-%d", id),
+					PrefixHash:   prefix,
+					Prompt:       "hi",
+					ResponseChan: make(chan scheduler.StreamChunk, 4),
+					Context:      context.Background(),
+				}
+				metrics.IncActiveRequests()
+				reg.ExecuteRequest(context.Background(), req)
+				chunk, ok := <-req.ResponseChan
+				if !ok || chunk.Err != nil || (chunk.Content != "from-w1" && chunk.Content != "from-w2") {
+					t.Errorf("req %d unexpected result: ok=%v chunk=%+v", id, ok, chunk)
+				}
+			}(i)
+		}
+
+		go func() {
+			<-start
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			drainDone <- reg.DrainWorker(ctx, w1.WorkerID, false)
+		}()
+
+		close(start)
+		wg.Wait()
+
+		select {
+		case err := <-drainDone:
+			if err != nil {
+				t.Fatalf("expected nil DrainWorker error, got %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("DrainWorker did not complete after concurrent requests finished")
+		}
+		if !w1.IsDraining() {
+			t.Fatal("expected w1 marked draining")
+		}
+		if _, fails, _, _ := breakerSnapshot(w1.Breaker); fails != 0 {
+			t.Fatalf("expected w1 failCount=0 during drain, got %d", fails)
+		}
+		if _, fails, _, _ := breakerSnapshot(w2.Breaker); fails != 0 {
+			t.Fatalf("expected w2 failCount=0 during drain, got %d", fails)
+		}
+		if w1.Snapshot().ActiveRequests != 0 || w2.Snapshot().ActiveRequests != 0 {
+			t.Fatalf("expected worker active counters at 0, got w1=%d w2=%d",
+				w1.Snapshot().ActiveRequests, w2.Snapshot().ActiveRequests)
+		}
+		if snap := metrics.Snapshot(); snap.ActiveRequests != 0 || snap.SuccessfulRequests != callers {
+			t.Fatalf("expected active=0 ok=%d, got active=%d ok=%d", callers, snap.ActiveRequests, snap.SuccessfulRequests)
+		}
+	})
+
+	t.Run("ErrWorkerDraining triggers retry exclusion and failover to healthy sibling", func(t *testing.T) {
+		// Note: ExecuteRequest's selectWorkerExcluding -> runAttempt gap has no
+		// production test hook to pause deterministically between the two calls.
+		// Verify the exact retry-loop sequence directly with zero upstream requests
+		// hitting the draining worker:
+		//   1. runAttempt on draining w1 returns ErrWorkerDraining (no HTTP, no breaker failure).
+		//   2. isRetryableUpstreamError classifies it retryable.
+		//   3. Adding w1 to excluded lets preflight and selection choose w2 cleanly.
+		//   4. runAttempt on w2 succeeds, leaving w1 untouched.
+		var w1Hits atomic.Int64
+		w1Handler := func(w http.ResponseWriter, r *http.Request) {
+			w1Hits.Add(1)
+			okJSONHandler("from-w1")(w, r)
+		}
+		policy := DefaultRetryPolicy()
+		policy.MaxAttempts = 2
+		policy.BaseBackoff = time.Millisecond
+		policy.MaxBackoff = time.Millisecond
+		policy.MinRetryReserve = 2
+		policy.MaxRetryTokens = 2
+
+		reg, w1, w2, metrics := newTwoWorkerRetryRegistry(t, w1Handler, okJSONHandler("from-w2"), policy)
+		prefix := findPrefixForWorker(t, reg, w1.WorkerID)
+		req := &scheduler.Request{
+			ID:           "drain-retry-seq",
+			PrefixHash:   prefix,
+			Prompt:       "hi",
+			ResponseChan: make(chan scheduler.StreamChunk, 4),
+			Context:      context.Background(),
+		}
+
+		// Simulate w1 turning draining immediately after selection.
+		w1.SetDraining(true)
+		emitted := false
+		err1 := reg.runAttempt(context.Background(), w1, req, time.Now(), &emitted)
+		if !errors.Is(err1, ErrWorkerDraining) {
+			t.Fatalf("expected ErrWorkerDraining from runAttempt, got %v", err1)
+		}
+		if !isRetryableUpstreamError(err1, policy.RetryTimeout) {
+			t.Fatal("expected ErrWorkerDraining to be retryable")
+		}
+		if emitted {
+			t.Fatal("expected no chunk emitted from draining worker")
+		}
+
+		excluded := map[string]struct{}{w1.WorkerID: {}}
+		if !reg.hasAvailableWorkerExcluding(excluded) {
+			t.Fatal("expected eligible sibling w2 available during retry preflight")
+		}
+		nextWorker, selErr := reg.selectWorkerExcluding(req.PrefixHash, "prefix-hash", excluded)
+		if selErr != nil || nextWorker != w2 {
+			t.Fatalf("expected retry selection to pick w2, got w=%v err=%v", nextWorker, selErr)
+		}
+		if err2 := reg.runAttempt(context.Background(), nextWorker, req, time.Now(), &emitted); err2 != nil {
+			t.Fatalf("expected retry attempt on w2 to succeed, got %v", err2)
+		}
+
+		chunk, ok := <-req.ResponseChan
+		if !ok || chunk.Err != nil || chunk.Content != "from-w2" {
+			t.Fatalf("expected failover response from w2, got ok=%v chunk=%+v", ok, chunk)
+		}
+		if w1Hits.Load() != 0 {
+			t.Fatalf("expected zero upstream requests to draining w1, got %d", w1Hits.Load())
+		}
+		if state, fails, _, _ := breakerSnapshot(w1.Breaker); state != StateHealthy || fails != 0 {
+			t.Fatalf("expected w1 breaker untouched, got (%s, %d)", state, fails)
+		}
+		if w1.Snapshot().ActiveRequests != 0 || w1.Snapshot().TotalRequests != 0 {
+			t.Fatalf("expected w1 active=0 total=0, got %+v", w1.Snapshot())
+		}
+		if w2.Snapshot().ActiveRequests != 0 || w2.Snapshot().TotalRequests != 1 {
+			t.Fatalf("expected w2 active=0 total=1, got %+v", w2.Snapshot())
+		}
+		if metrics.Snapshot().ActiveRequests != 0 {
+			t.Fatal("expected global ActiveRequests=0")
+		}
+	})
+
+	t.Run("SetWorkerDraining unknown returns ErrWorkerNotFound and undrain preserves dead breaker", func(t *testing.T) {
+		reg := NewClusterRegistry(router.NewHashRing(16), telemetry.NewMetricsCollector())
+		if err := reg.SetWorkerDraining("missing", true); !errors.Is(err, ErrWorkerNotFound) {
+			t.Fatalf("expected ErrWorkerNotFound, got %v", err)
+		}
+		w := NewWorkerNode("Worker-1", "http://127.0.0.1:9001", 8, false)
+		w.Breaker.Trip()
+		reg.RegisterWorker(w)
+		if err := reg.SetWorkerDraining("Worker-1", true); err != nil {
+			t.Fatalf("drain failed: %v", err)
+		}
+		if err := reg.SetWorkerDraining("Worker-1", false); err != nil {
+			t.Fatalf("undrain failed: %v", err)
+		}
+		if w.IsDraining() || w.Breaker.State() != StateDead {
+			t.Fatalf("expected undrain only clears drain flag, got draining=%v state=%s", w.IsDraining(), w.Breaker.State())
+		}
+	})
+}
+
+func TestClusterRegistryDrainWorkerLifecycleAndPointerIdentity(t *testing.T) {
+	t.Run("unknown worker returns ErrWorkerNotFound", func(t *testing.T) {
+		reg := NewClusterRegistry(router.NewHashRing(16), telemetry.NewMetricsCollector())
+		if err := reg.DrainWorker(context.Background(), "missing", true); !errors.Is(err, ErrWorkerNotFound) {
+			t.Fatalf("expected ErrWorkerNotFound, got %v", err)
+		}
+	})
+
+	t.Run("zero active requests drains immediately and unregisters when requested", func(t *testing.T) {
+		ring := router.NewHashRing(16)
+		reg := NewClusterRegistry(ring, telemetry.NewMetricsCollector())
+		w := NewWorkerNode("Worker-1", "http://127.0.0.1:9001", 8, false)
+		reg.RegisterWorker(w)
+
+		if err := reg.DrainWorker(context.Background(), "Worker-1", true); err != nil {
+			t.Fatalf("DrainWorker failed: %v", err)
+		}
+		if !w.IsDraining() {
+			t.Fatal("expected drained worker marked draining")
+		}
+		if _, ok := reg.GetWorker("Worker-1"); ok || len(ring.Workers()) != 0 {
+			t.Fatal("expected worker unregistered from registry and ring")
+		}
+	})
+
+	t.Run("active request completes drain with unregister=false", func(t *testing.T) {
+		reg := NewClusterRegistry(router.NewHashRing(16), telemetry.NewMetricsCollector())
+		w := NewWorkerNode("Worker-1", "http://127.0.0.1:9001", 8, false)
+		reg.RegisterWorker(w)
+		if !w.TryIncActive() {
+			t.Fatal("expected to hold active slot")
+		}
+
+		drainDone := make(chan error, 1)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			drainDone <- reg.DrainWorker(ctx, "Worker-1", false)
+		}()
+
+		deadline := time.Now().Add(time.Second)
+		for !w.IsDraining() && time.Now().Before(deadline) {
+			runtime.Gosched()
+		}
+		if !w.IsDraining() {
+			w.DecActiveWithOutcome(0, OutcomeCancelled)
+			t.Fatal("expected worker marked draining")
+		}
+		if _, err := reg.SelectWorker(42, "prefix-hash"); !errors.Is(err, ErrNoAvailableWorkers) {
+			w.DecActiveWithOutcome(0, OutcomeCancelled)
+			t.Fatalf("expected draining worker excluded from selection, got %v", err)
+		}
+
+		w.DecActiveWithOutcome(0, OutcomeSuccess)
+		select {
+		case err := <-drainDone:
+			if err != nil {
+				t.Fatalf("expected nil DrainWorker error, got %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("DrainWorker did not finish after active slot released")
+		}
+
+		got, ok := reg.GetWorker("Worker-1")
+		if !ok || got != w {
+			t.Fatalf("expected Worker-1 to remain registered with unregister=false, got ok=%v worker=%+v", ok, got)
+		}
+		if !w.IsDraining() {
+			t.Fatal("expected Worker-1 to remain marked draining")
+		}
+	})
+
+	t.Run("already cancelled context completes immediately when idle and returns Canceled when active", func(t *testing.T) {
+		reg := NewClusterRegistry(router.NewHashRing(16), telemetry.NewMetricsCollector())
+		wIdle := NewWorkerNode("Worker-Idle", "http://127.0.0.1:9001", 8, false)
+		wBusy := NewWorkerNode("Worker-Busy", "http://127.0.0.1:9002", 8, false)
+		reg.RegisterWorker(wIdle)
+		reg.RegisterWorker(wBusy)
+		if !wBusy.TryIncActive() {
+			t.Fatal("expected to hold slot on wBusy")
+		}
+		defer wBusy.DecActiveWithOutcome(0, OutcomeCancelled)
+
+		cancelledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		if err := reg.DrainWorker(cancelledCtx, "Worker-Idle", false); err != nil {
+			t.Fatalf("expected nil when idle worker drained with pre-cancelled ctx, got %v", err)
+		}
+		if !wIdle.IsDraining() {
+			t.Fatal("expected wIdle marked draining")
+		}
+		if err := reg.DrainWorker(cancelledCtx, "Worker-Busy", true); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled when busy worker drained with pre-cancelled ctx, got %v", err)
+		}
+		if !wBusy.IsDraining() {
+			t.Fatal("expected wBusy retained as draining on cancel")
+		}
+		if _, ok := reg.GetWorker("Worker-Busy"); !ok {
+			t.Fatal("expected wBusy not unregistered on cancel")
+		}
+	})
+
+	t.Run("timeout retains drain flag and does not unregister", func(t *testing.T) {
+		reg := NewClusterRegistry(router.NewHashRing(16), telemetry.NewMetricsCollector())
+		w := NewWorkerNode("Worker-1", "http://127.0.0.1:9001", 8, false)
+		reg.RegisterWorker(w)
+		if !w.TryIncActive() {
+			t.Fatal("expected to hold slot")
+		}
+		defer w.DecActiveWithOutcome(0, OutcomeCancelled)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		err := reg.DrainWorker(ctx, "Worker-1", true)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded, got %v", err)
+		}
+		if !w.IsDraining() {
+			t.Fatal("expected worker to remain draining after timeout")
+		}
+		if _, ok := reg.GetWorker("Worker-1"); !ok {
+			t.Fatal("expected worker NOT unregistered on drain timeout")
+		}
+	})
+
+	t.Run("replacement rejected while draining and pointer identity protects new worker", func(t *testing.T) {
+		ring := router.NewHashRing(16)
+		reg := NewClusterRegistry(ring, telemetry.NewMetricsCollector())
+		wOld := NewWorkerNode("Worker-1", "http://127.0.0.1:9001", 8, false)
+		wNew := NewWorkerNode("Worker-1", "http://127.0.0.1:9101", 8, false)
+		reg.RegisterWorker(wOld)
+		if !wOld.TryIncActive() {
+			t.Fatal("expected to hold slot on wOld")
+		}
+
+		drainDone := make(chan error, 1)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			drainDone <- reg.DrainWorker(ctx, "Worker-1", true)
+		}()
+
+		// Wait deterministically for wOld to be marked draining.
+		deadline := time.Now().Add(time.Second)
+		for !wOld.IsDraining() && time.Now().Before(deadline) {
+			runtime.Gosched()
+		}
+		if !wOld.IsDraining() {
+			wOld.DecActiveWithOutcome(0, OutcomeCancelled)
+			t.Fatal("wOld was never marked draining")
+		}
+
+		// Attempting to replace while draining must fail with ErrWorkerDraining.
+		if err := reg.TryRegisterWorker(wNew); !errors.Is(err, ErrWorkerDraining) {
+			wOld.DecActiveWithOutcome(0, OutcomeCancelled)
+			t.Fatalf("expected ErrWorkerDraining when replacing draining worker, got %v", err)
+		}
+
+		// Unregister old worker explicitly and register replacement while drain is still waiting.
+		reg.UnregisterWorker("Worker-1")
+		if err := reg.TryRegisterWorker(wNew); err != nil {
+			wOld.DecActiveWithOutcome(0, OutcomeCancelled)
+			t.Fatalf("register wNew after unregister failed: %v", err)
+		}
+
+		// Release wOld's in-flight slot: drain completes without unregistering wNew!
+		wOld.DecActiveWithOutcome(0, OutcomeSuccess)
+		select {
+		case err := <-drainDone:
+			if err != nil {
+				t.Fatalf("expected nil drain error, got %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("DrainWorker did not finish after wOld slot released")
+		}
+
+		got, ok := reg.GetWorker("Worker-1")
+		if !ok || got != wNew {
+			t.Fatalf("expected replacement wNew to remain registered, got ok=%v worker=%+v", ok, got)
+		}
+		if wNew.IsDraining() {
+			t.Fatal("expected replacement wNew not marked draining")
+		}
+		if rw := ring.Workers(); len(rw) != 1 || rw[0] != "Worker-1" {
+			t.Fatalf("expected Worker-1 to remain in ring, got %v", rw)
+		}
+	})
+}

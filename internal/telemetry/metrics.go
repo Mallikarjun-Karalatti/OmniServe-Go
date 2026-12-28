@@ -49,6 +49,7 @@ type WorkerSnapshot struct {
 	KVCacheHitRatio  float64 `json:"kv_cache_hit_ratio"`
 	AverageLatencyMs float64 `json:"average_latency_ms"`
 	CircuitTripped   bool    `json:"circuit_tripped"`
+	Draining         bool    `json:"draining"`
 }
 
 // MetricsCollector tracks real-time performance and load metrics across OmniServe-Go.
