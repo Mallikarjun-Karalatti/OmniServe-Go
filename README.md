@@ -1,5 +1,7 @@
 # OmniServe-Go
 
+[![CI](https://github.com/Mallikarjun-Karalatti/OmniServe-Go/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Mallikarjun-Karalatti/OmniServe-Go/actions/workflows/ci.yml)
+
 > **Pure-stdlib Go inference gateway with continuous dynamic batching, prefix-aware consistent-hash routing, circuit breaking, backpressure, SSE streaming, and cross-process HTTP membership synchronization.**
 
 OmniServe-Go exposes an OpenAI-compatible `/v1/chat/completions` API in front of HTTP/SSE inference workers. It implements bounded priority queuing, time/size-bounded dynamic batching, per-worker concurrency limits, deadline propagation, bounded upstream retries with retry budgets, worker draining, single-probe half-open recovery, and an optional single-node HTTP membership control plane for synchronizing multiple gateway instances.
