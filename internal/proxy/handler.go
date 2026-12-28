@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -55,6 +56,13 @@ type UsageTelemetry struct {
 	TotalTokens      int `json:"total_tokens"`
 }
 
+const (
+	defaultMaxRequestBodyBytes   int64 = 1 << 20  // 1 MiB for /v1/chat/completions
+	maxAdminRequestBodyBytes     int64 = 64 << 10 // 64 KiB for admin POST endpoints
+	maxBatchSizeConfigLimit            = 1024
+	maxBatchTimeoutMsConfigLimit       = 60000
+)
+
 // ProxyHandler encapsulates HTTP endpoints for the OmniServe-Go gateway.
 type ProxyHandler struct {
 	queue               *scheduler.BoundedQueue
@@ -62,8 +70,119 @@ type ProxyHandler struct {
 	metrics             *telemetry.MetricsCollector
 	batcher             *scheduler.DynamicBatcher
 	requestTimeout      atomic.Int64 // Optional per-request gateway timeout in nanoseconds (0 = disabled).
+	maxRequestBodyBytes atomic.Int64 // Optional /v1/chat/completions body limit in bytes (0 = default 1 MiB).
 	maxInFlightRequests atomic.Int64 // Optional admission limit across HTTP handlers (0 = disabled).
 	inFlightRequests    atomic.Int64 // Current admitted HTTP requests (including streaming).
+}
+
+// SetMaxRequestBodyBytes configures the maximum accepted request body size for
+// /v1/chat/completions. Non-positive values are ignored so an existing valid
+// limit (or the 1 MiB default) is preserved.
+func (p *ProxyHandler) SetMaxRequestBodyBytes(n int64) {
+	if n <= 0 {
+		return
+	}
+	p.maxRequestBodyBytes.Store(n)
+}
+
+func (p *ProxyHandler) requestBodyLimit() int64 {
+	if n := p.maxRequestBodyBytes.Load(); n > 0 {
+		return n
+	}
+	return defaultMaxRequestBodyBytes
+}
+
+func writeJSONError(w http.ResponseWriter, status int, errType, code, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error": map[string]string{
+			"message": msg,
+			"type":    errType,
+			"code":    code,
+		},
+	})
+}
+
+func decodeJSONStrict(w http.ResponseWriter, r *http.Request, maxBytes int64, disallowUnknown bool, dst any) bool {
+	if r.Body == nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Request body is empty.")
+		return false
+	}
+	defer r.Body.Close()
+
+	limited := http.MaxBytesReader(w, r.Body, maxBytes)
+	dec := json.NewDecoder(limited)
+	if disallowUnknown {
+		dec.DisallowUnknownFields()
+	}
+
+	if err := dec.Decode(dst); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_body_too_large",
+				"Request body exceeds maximum allowed size.")
+			return false
+		}
+		if errors.Is(err, io.EOF) {
+			writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Request body is empty.")
+			return false
+		}
+		writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid JSON payload: "+err.Error())
+		return false
+	}
+
+	// Reject trailing non-whitespace JSON tokens (e.g., "{} {}" or "{} garbage").
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_body_too_large",
+				"Request body exceeds maximum allowed size.")
+			return false
+		}
+		writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Request body must contain a single JSON object.")
+		return false
+	}
+
+	return true
+}
+
+func validateChatCompletionRequest(req *ChatCompletionRequest, headerStrategy string) (routingStrategy string, errCode string, errMsg string) {
+	if len(req.Messages) == 0 && strings.TrimSpace(req.Prompt) == "" {
+		return "", "missing_prompt", "Request must include non-empty messages or prompt."
+	}
+
+	for _, msg := range req.Messages {
+		if strings.TrimSpace(msg.Role) == "" {
+			return "", "invalid_message_role", "Each message must include a non-empty role."
+		}
+	}
+
+	if req.MaxTokens < 0 {
+		return "", "invalid_max_tokens", "max_tokens must be greater than or equal to 0."
+	}
+
+	if math.IsNaN(req.Temperature) || math.IsInf(req.Temperature, 0) || req.Temperature < 0 || req.Temperature > 2 {
+		return "", "invalid_temperature", "temperature must be between 0 and 2."
+	}
+
+	// Preserve existing precedence: body routing_strategy overrides X-Routing-Strategy;
+	// empty in both defaults to prefix-hash.
+	routingStrategy = req.RoutingStrategy
+	if routingStrategy == "" {
+		routingStrategy = headerStrategy
+	}
+	if routingStrategy == "" {
+		routingStrategy = "prefix-hash"
+	}
+	switch routingStrategy {
+	case "prefix-hash", "round-robin", "random":
+	default:
+		return "", "invalid_routing_strategy", "routing_strategy must be one of: prefix-hash, round-robin, random."
+	}
+
+	return routingStrategy, "", ""
 }
 
 // SetMaxInFlightRequests configures an optional gateway-wide admission cap
@@ -152,26 +271,16 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		http.Error(w, "Failed to read request body", http.StatusBadRequest)
-		return
-	}
-	defer r.Body.Close()
-
 	var reqPayload ChatCompletionRequest
-	if err := json.Unmarshal(body, &reqPayload); err != nil {
-		http.Error(w, "Invalid JSON payload: "+err.Error(), http.StatusBadRequest)
+	// Allow unknown fields on /v1/chat/completions for OpenAI client compatibility.
+	if !decodeJSONStrict(w, r, p.requestBodyLimit(), false, &reqPayload) {
 		return
 	}
 
-	// Strategy header or body override
-	routingStrategy := reqPayload.RoutingStrategy
-	if routingStrategy == "" {
-		routingStrategy = r.Header.Get("X-Routing-Strategy")
-	}
-	if routingStrategy == "" {
-		routingStrategy = "prefix-hash"
+	routingStrategy, errCode, errMsg := validateChatCompletionRequest(&reqPayload, r.Header.Get("X-Routing-Strategy"))
+	if errCode != "" {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request_error", errCode, errMsg)
+		return
 	}
 
 	// Priority header or body override
@@ -435,8 +544,12 @@ func (p *ProxyHandler) HandleToggleWorkerFailure(w http.ResponseWriter, r *http.
 		WorkerID string `json:"worker_id"`
 		Fail     bool   `json:"fail"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	if !decodeJSONStrict(w, r, maxAdminRequestBodyBytes, true, &payload) {
+		return
+	}
+	payload.WorkerID = strings.TrimSpace(payload.WorkerID)
+	if payload.WorkerID == "" {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "invalid_worker_id", "worker_id must be non-empty.")
 		return
 	}
 
@@ -465,8 +578,17 @@ func (p *ProxyHandler) HandleBatcherConfig(w http.ResponseWriter, r *http.Reques
 		MaxBatchSize   int `json:"max_batch_size"`
 		BatchTimeoutMs int `json:"batch_timeout_ms"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	if !decodeJSONStrict(w, r, maxAdminRequestBodyBytes, true, &cfg) {
+		return
+	}
+	if cfg.MaxBatchSize < 1 || cfg.MaxBatchSize > maxBatchSizeConfigLimit {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "invalid_max_batch_size",
+			"max_batch_size must be between 1 and 1024.")
+		return
+	}
+	if cfg.BatchTimeoutMs < 1 || cfg.BatchTimeoutMs > maxBatchTimeoutMsConfigLimit {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "invalid_batch_timeout_ms",
+			"batch_timeout_ms must be between 1 and 60000.")
 		return
 	}
 

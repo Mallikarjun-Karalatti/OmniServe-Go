@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1364,4 +1365,199 @@ func TestHandleChatCompletionsConcurrentAdmissionLimit(t *testing.T) {
 	if ws := worker.Snapshot(); ws.ActiveRequests != 0 {
 		t.Fatalf("expected worker ActiveRequests=0, got %d", ws.ActiveRequests)
 	}
+}
+
+func TestHandleChatCompletionsValidationAndBodyLimits(t *testing.T) {
+	t.Run("oversized body returns 413 without consuming admission or queue", func(t *testing.T) {
+		h, q, metrics := newTestProxy(4)
+		h.SetMaxRequestBodyBytes(128)
+		// Non-positive values must be ignored.
+		h.SetMaxRequestBodyBytes(0)
+		h.SetMaxRequestBodyBytes(-5)
+
+		oversized := fmt.Sprintf(`{"prompt":"%s"}`, strings.Repeat("a", 200))
+		rr := httptest.NewRecorder()
+		h.HandleChatCompletions(rr, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(oversized)))
+
+		if rr.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("expected 413, got %d body=%s", rr.Code, rr.Body.String())
+		}
+		if !strings.Contains(rr.Body.String(), "request_body_too_large") {
+			t.Fatalf("expected request_body_too_large JSON error, got %s", rr.Body.String())
+		}
+		if h.inFlightRequests.Load() != 0 || q.Len() != 0 || metrics.Snapshot().ActiveRequests != 0 {
+			t.Fatal("oversized request must not consume admission, queue, or active counters")
+		}
+	})
+
+	t.Run("malformed, empty, null, and trailing JSON return 400", func(t *testing.T) {
+		h, q, metrics := newTestProxy(4)
+		cases := []struct {
+			name string
+			body string
+		}{
+			{"empty body", ""},
+			{"invalid syntax", "{bad"},
+			{"null json", "null"},
+			{"trailing object", `{"prompt":"hi"} {"extra":true}`},
+			{"trailing garbage", `{"prompt":"hi"} trailing`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				rr := httptest.NewRecorder()
+				h.HandleChatCompletions(rr, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(tc.body)))
+				if rr.Code != http.StatusBadRequest {
+					t.Fatalf("expected 400, got %d body=%s", rr.Code, rr.Body.String())
+				}
+				if !strings.Contains(rr.Body.String(), `"error":`) {
+					t.Fatalf("expected structured JSON error, got %s", rr.Body.String())
+				}
+			})
+		}
+		if h.inFlightRequests.Load() != 0 || q.Len() != 0 || metrics.Snapshot().ActiveRequests != 0 {
+			t.Fatal("invalid requests must not consume admission, queue, or active counters")
+		}
+	})
+
+	t.Run("field validation rejects invalid payloads and preserves compatibility", func(t *testing.T) {
+		h, q, metrics := newTestProxy(4)
+		badCases := []struct {
+			name           string
+			body           string
+			headerStrategy string
+			wantCode       string
+		}{
+			{"empty object", `{}`, "", "missing_prompt"},
+			{"whitespace prompt only", `{"prompt":"   "}`, "", "missing_prompt"},
+			{"empty message role", `{"messages":[{"role":"  ","content":"hi"}]}`, "", "invalid_message_role"},
+			{"negative max_tokens", `{"prompt":"hi","max_tokens":-1}`, "", "invalid_max_tokens"},
+			{"negative temperature", `{"prompt":"hi","temperature":-0.1}`, "", "invalid_temperature"},
+			{"temperature above 2", `{"prompt":"hi","temperature":2.1}`, "", "invalid_temperature"},
+			{"invalid body routing strategy", `{"prompt":"hi","routing_strategy":"least-magic"}`, "", "invalid_routing_strategy"},
+			{"invalid header routing strategy", `{"prompt":"hi"}`, "bad-strategy", "invalid_routing_strategy"},
+		}
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(tc.body))
+				if tc.headerStrategy != "" {
+					req.Header.Set("X-Routing-Strategy", tc.headerStrategy)
+				}
+				rr := httptest.NewRecorder()
+				h.HandleChatCompletions(rr, req)
+				if rr.Code != http.StatusBadRequest {
+					t.Fatalf("expected 400, got %d body=%s", rr.Code, rr.Body.String())
+				}
+				if !strings.Contains(rr.Body.String(), tc.wantCode) {
+					t.Fatalf("expected error code %q, got %s", tc.wantCode, rr.Body.String())
+				}
+			})
+		}
+		if h.inFlightRequests.Load() != 0 || q.Len() != 0 || metrics.Snapshot().ActiveRequests != 0 {
+			t.Fatal("invalid requests must not consume admission, queue, or active counters")
+		}
+	})
+
+	t.Run("unknown fields, custom role, large max_tokens, and body precedence are allowed", func(t *testing.T) {
+		h, q, metrics := newTestProxy(4)
+		body := `{"prompt":"","messages":[{"role":"developer","content":"be brief"}],"max_tokens":100000,"temperature":2,"routing_strategy":"round-robin","top_p":0.9,"user":"u1"}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+		// Body routing_strategy overrides invalid header per existing precedence.
+		req.Header.Set("X-Routing-Strategy", "ignored-because-body-wins")
+		rr := httptest.NewRecorder()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			h.HandleChatCompletions(rr, req)
+		}()
+
+		enqueued := popRequest(t, q)
+		if enqueued.RoutingStrategy != "round-robin" {
+			t.Fatalf("expected body strategy round-robin to win, got %q", enqueued.RoutingStrategy)
+		}
+		enqueued.ResponseChan <- scheduler.StreamChunk{ID: enqueued.ID, Content: "ok", IsLast: true}
+		enqueued.CloseResponse()
+		metrics.DecActiveRequests(true)
+		waitDone(t, done, "handler did not finish")
+		if rr.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK, got %d body=%s", rr.Code, rr.Body.String())
+		}
+	})
+}
+
+func TestAdminEndpointsValidationAndBodyLimits(t *testing.T) {
+	metrics := telemetry.NewMetricsCollector()
+	reg := cluster.NewClusterRegistry(router.NewHashRing(16), metrics)
+	w1 := cluster.NewWorkerNode("Worker-1", "http://127.0.0.1:9001", 16, true)
+	reg.RegisterWorker(w1)
+	q := scheduler.NewBoundedQueue(8, metrics)
+	batcher := scheduler.NewDynamicBatcher(q, scheduler.DefaultBatchConfig(), reg.ExecuteBatch, metrics)
+	h := NewProxyHandler(q, reg, metrics, batcher)
+
+	t.Run("toggle-failure rejects oversized, unknown fields, trailing JSON, and empty worker_id", func(t *testing.T) {
+		oversized := fmt.Sprintf(`{"worker_id":"%s"}`, strings.Repeat("w", int(maxAdminRequestBodyBytes)+10))
+		rrOver := httptest.NewRecorder()
+		h.HandleToggleWorkerFailure(rrOver, httptest.NewRequest(http.MethodPost, "/api/v1/workers/toggle-failure", strings.NewReader(oversized)))
+		if rrOver.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("expected 413, got %d body=%s", rrOver.Code, rrOver.Body.String())
+		}
+
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{"unknown field", `{"worker_id":"Worker-1","extra":true}`},
+			{"trailing json", `{"worker_id":"Worker-1"} {}`},
+			{"empty worker_id", `{"worker_id":"   ","fail":true}`},
+			{"null body", `null`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rr := httptest.NewRecorder()
+				h.HandleToggleWorkerFailure(rr, httptest.NewRequest(http.MethodPost, "/api/v1/workers/toggle-failure", strings.NewReader(tc.body)))
+				if rr.Code != http.StatusBadRequest {
+					t.Fatalf("expected 400, got %d body=%s", rr.Code, rr.Body.String())
+				}
+				if !strings.Contains(rr.Body.String(), `"error":`) {
+					t.Fatalf("expected structured JSON error, got %s", rr.Body.String())
+				}
+			})
+		}
+	})
+
+	t.Run("batcher config enforces body limit, strict decoding, and ranges", func(t *testing.T) {
+		oversized := fmt.Sprintf(`{"max_batch_size":16,"batch_timeout_ms":10,"pad":"%s"}`, strings.Repeat("x", int(maxAdminRequestBodyBytes)+10))
+		rrOver := httptest.NewRecorder()
+		h.HandleBatcherConfig(rrOver, httptest.NewRequest(http.MethodPost, "/api/v1/config/batcher", strings.NewReader(oversized)))
+		if rrOver.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("expected 413, got %d body=%s", rrOver.Code, rrOver.Body.String())
+		}
+
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{"unknown field", `{"max_batch_size":8,"batch_timeout_ms":10,"foo":1}`},
+			{"trailing json", `{"max_batch_size":8,"batch_timeout_ms":10} garbage`},
+			{"zero batch size", `{"max_batch_size":0,"batch_timeout_ms":10}`},
+			{"batch size too large", `{"max_batch_size":1025,"batch_timeout_ms":10}`},
+			{"zero timeout", `{"max_batch_size":8,"batch_timeout_ms":0}`},
+			{"timeout too large", `{"max_batch_size":8,"batch_timeout_ms":60001}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rr := httptest.NewRecorder()
+				h.HandleBatcherConfig(rr, httptest.NewRequest(http.MethodPost, "/api/v1/config/batcher", strings.NewReader(tc.body)))
+				if rr.Code != http.StatusBadRequest {
+					t.Fatalf("expected 400, got %d body=%s", rr.Code, rr.Body.String())
+				}
+				if !strings.Contains(rr.Body.String(), `"error":`) {
+					t.Fatalf("expected structured JSON error, got %s", rr.Body.String())
+				}
+			})
+		}
+
+		rrOK := httptest.NewRecorder()
+		h.HandleBatcherConfig(rrOK, httptest.NewRequest(http.MethodPost, "/api/v1/config/batcher", strings.NewReader(`{"max_batch_size":1024,"batch_timeout_ms":60000}`)))
+		if rrOK.Code != http.StatusOK {
+			t.Fatalf("expected 200 on valid boundary config, got %d body=%s", rrOK.Code, rrOK.Body.String())
+		}
+	})
 }
