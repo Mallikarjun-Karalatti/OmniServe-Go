@@ -528,12 +528,15 @@ func TestWorkerDrainingIndependentOfBreakerAndSerializedInSnapshot(t *testing.T)
 	if !w.IsDraining() || w.Breaker.State() != StateDegraded {
 		t.Fatalf("expected degraded+draining, got state=%s draining=%v", w.Breaker.State(), w.IsDraining())
 	}
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	w.Breaker.nowFunc = func() time.Time { return now }
 	w.Breaker.Trip()
 	if !w.IsDraining() || w.Breaker.State() != StateDead {
 		t.Fatalf("expected dead+draining, got state=%s draining=%v", w.Breaker.State(), w.IsDraining())
 	}
+	now = now.Add(defaultOpenTimeout)
 	if !w.Ping(context.Background(), http.DefaultClient) || !w.IsDraining() {
-		t.Fatal("expected mock Ping to preserve draining=true")
+		t.Fatal("expected mock Ping after half-open cooldown to preserve draining=true")
 	}
 	w.SetSimulatedFailure(false)
 	if !w.IsDraining() || w.Breaker.State() != StateHealthy {
@@ -550,4 +553,259 @@ func TestWorkerDrainingIndependentOfBreakerAndSerializedInSnapshot(t *testing.T)
 	if w.Breaker.State() != StateDead {
 		t.Fatalf("expected breaker to remain StateDead after undraining, got %s", w.Breaker.State())
 	}
+}
+
+func TestCircuitBreakerHalfOpenSingleProbeAndLateOutcomes(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+	readNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+
+	cb := NewCircuitBreaker(3)
+	cb.nowFunc = readNow
+	cb.SetOpenTimeout(10 * time.Second)
+
+	cb.Trip()
+	if cb.IsAvailable() {
+		t.Fatal("expected Dead breaker unavailable for ordinary traffic")
+	}
+
+	// Before cooldown elapses, probe must be denied.
+	advance(9 * time.Second)
+	if tok, ok := cb.TryStartProbe(); ok || tok != 0 {
+		t.Fatalf("expected probe denied before cooldown, got tok=%d ok=%v", tok, ok)
+	}
+
+	// At cooldown, concurrent callers must yield exactly one probe owner.
+	advance(1 * time.Second)
+	const callers = 16
+	start := make(chan struct{})
+	var won atomic.Int64
+	var token atomic.Uint64
+	var wg sync.WaitGroup
+	wg.Add(callers)
+	for i := 0; i < callers; i++ {
+		go func() {
+			defer wg.Done()
+			<-start
+			if tok, ok := cb.TryStartProbe(); ok {
+				won.Add(1)
+				token.Store(tok)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if won.Load() != 1 {
+		t.Fatalf("expected exactly 1 probe winner, got %d", won.Load())
+	}
+	if cb.State() != StateHalfOpen || cb.IsAvailable() {
+		t.Fatalf("expected HalfOpen and unavailable to ordinary traffic, got state=%s avail=%v", cb.State(), cb.IsAvailable())
+	}
+
+	// Late ordinary RecordSuccess and RecordFailure must NOT disturb HalfOpen probe.
+	cb.RecordSuccess()
+	cb.RecordFailure()
+	if cb.State() != StateHalfOpen {
+		t.Fatalf("expected late ordinary outcomes ignored during HalfOpen, got %s", cb.State())
+	}
+
+	// Stale/wrong token cannot complete probe.
+	badToken := token.Load() + 99
+	if cb.RecordProbeSuccess(badToken) || cb.RecordProbeFailure(badToken) || cb.CancelProbe(badToken) {
+		t.Fatal("expected wrong probe token rejected")
+	}
+
+	// CancelProbe must return to Dead WITHOUT resetting the original openedAt cooldown.
+	advance(5 * time.Second)
+	if !cb.CancelProbe(token.Load()) {
+		t.Fatal("expected CancelProbe to succeed for owner token")
+	}
+	if cb.State() != StateDead {
+		t.Fatalf("expected Dead after CancelProbe, got %s", cb.State())
+	}
+	// Duplicate completion after cancel must fail.
+	if cb.RecordProbeSuccess(token.Load()) {
+		t.Fatal("expected duplicate completion rejected after CancelProbe")
+	}
+
+	// Original cooldown already elapsed, so a new probe is immediately permitted.
+	tok2, ok := cb.TryStartProbe()
+	if !ok || tok2 == token.Load() {
+		t.Fatalf("expected immediate re-probe with new token after CancelProbe, got tok=%d ok=%v", tok2, ok)
+	}
+
+	// Failed probe must return to Dead AND start a fresh 10s cooldown.
+	if !cb.RecordProbeFailure(tok2) {
+		t.Fatal("expected RecordProbeFailure to succeed")
+	}
+	if cb.State() != StateDead {
+		t.Fatalf("expected Dead after failed probe, got %s", cb.State())
+	}
+	advance(9 * time.Second)
+	if _, ok := cb.TryStartProbe(); ok {
+		t.Fatal("expected probe denied during fresh cooldown after failed probe")
+	}
+
+	// One successful probe immediately restores Healthy (recoveryThreshold=2 not required).
+	advance(1 * time.Second)
+	tok3, ok := cb.TryStartProbe()
+	if !ok {
+		t.Fatal("expected probe allowed after fresh cooldown")
+	}
+	if !cb.RecordProbeSuccess(tok3) {
+		t.Fatal("expected RecordProbeSuccess to succeed")
+	}
+	if cb.State() != StateHealthy || !cb.IsAvailable() {
+		t.Fatalf("expected single successful probe to restore Healthy, got %s", cb.State())
+	}
+
+	// Late RecordSuccess/RecordFailure while Dead must also be ignored.
+	cb.Trip()
+	beforeOpened := cb.openedAt
+	advance(3 * time.Second)
+	cb.RecordSuccess()
+	cb.RecordFailure()
+	if cb.State() != StateDead || !cb.openedAt.Equal(beforeOpened) {
+		t.Fatalf("expected late ordinary outcomes ignored while Dead, got state=%s openedAt=%v want=%v",
+			cb.State(), cb.openedAt, beforeOpened)
+	}
+}
+
+func TestCircuitBreakerTTLAndSuccessOrdering(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	cb := NewCircuitBreaker(3)
+	cb.nowFunc = func() time.Time { return now }
+	cb.SetOpenTimeout(5 * time.Second)
+
+	// TTL=0 disabled.
+	now = now.Add(time.Hour)
+	if cb.ExpireIfStale(0) {
+		t.Fatal("expected TTL=0 disabled")
+	}
+	if cb.State() != StateHealthy {
+		t.Fatalf("expected Healthy, got %s", cb.State())
+	}
+
+	// Reset refreshes lastHealthy; positive TTL expires only after ttl elapses.
+	cb.Reset()
+	now = now.Add(30 * time.Second)
+	if cb.ExpireIfStale(30 * time.Second) {
+		t.Fatal("expected not expired at exact TTL boundary")
+	}
+	now = now.Add(time.Millisecond)
+	if !cb.ExpireIfStale(30 * time.Second) {
+		t.Fatal("expected expired past TTL")
+	}
+	if cb.State() != StateDead {
+		t.Fatalf("expected Dead after TTL expiration, got %s", cb.State())
+	}
+
+	// Repeated TTL sweep must NOT bypass HalfOpen or reset Dead cooldown.
+	opened := cb.openedAt
+	now = now.Add(6 * time.Second)
+	if cb.ExpireIfStale(1 * time.Second) {
+		t.Fatal("expected TTL sweep ignored while Dead")
+	}
+	if !cb.openedAt.Equal(opened) {
+		t.Fatal("expected TTL sweep not to reset openedAt")
+	}
+	tok, ok := cb.TryStartProbe()
+	if !ok {
+		t.Fatal("expected probe allowed after cooldown")
+	}
+	if cb.ExpireIfStale(1 * time.Second) {
+		t.Fatal("expected TTL sweep ignored while HalfOpen")
+	}
+	if !cb.RecordProbeSuccess(tok) {
+		t.Fatal("expected probe success")
+	}
+	// Fresh probe success updated lastHealthy, so immediate TTL check must keep Healthy.
+	if cb.ExpireIfStale(10*time.Second) || cb.State() != StateHealthy {
+		t.Fatalf("expected fresh probe success protected from immediate TTL expiry, got %s", cb.State())
+	}
+}
+
+func TestWorkerPingTrailingSlashAndHalfOpenCancellation(t *testing.T) {
+	var gotPath string
+	var status int = http.StatusOK
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotPath = r.URL.Path
+		s := status
+		mu.Unlock()
+		w.WriteHeader(s)
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	w := NewWorkerNode("Worker-1", srv.URL+"/", 8, false)
+	w.Breaker.nowFunc = func() time.Time { return now }
+	w.Breaker.SetOpenTimeout(5 * time.Second)
+
+	if !w.Ping(context.Background(), srv.Client()) {
+		t.Fatal("expected ping success")
+	}
+	mu.Lock()
+	path := gotPath
+	mu.Unlock()
+	if path != "/health" {
+		t.Fatalf("expected normalized /health path, got %q", path)
+	}
+
+	// Trip breaker and verify cancelled probe preserves original cooldown.
+	w.Breaker.Trip()
+	origOpened := w.Breaker.openedAt
+	now = now.Add(5 * time.Second)
+
+	cancelRT := &blockingPingRoundTripper{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	cancelClient := &http.Client{Transport: cancelRT}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan bool, 1)
+	go func() { done <- w.Ping(ctx, cancelClient) }()
+
+	<-cancelRT.started
+	cancel()
+	close(cancelRT.release)
+
+	if ok := <-done; ok {
+		t.Fatal("expected cancelled probe to return false")
+	}
+	if w.Breaker.State() != StateDead || !w.Breaker.openedAt.Equal(origOpened) || w.Breaker.probeInFlight {
+		t.Fatalf("expected Dead with preserved openedAt and no probeInFlight, got state=%s opened=%v inFlight=%v",
+			w.Breaker.State(), w.Breaker.openedAt, w.Breaker.probeInFlight)
+	}
+
+	// Subsequent live probe succeeds in one shot and restores Healthy.
+	if !w.Ping(context.Background(), srv.Client()) {
+		t.Fatal("expected live probe to succeed immediately after cancelled probe")
+	}
+	if w.Breaker.State() != StateHealthy {
+		t.Fatalf("expected Healthy after probe success, got %s", w.Breaker.State())
+	}
+}
+
+type blockingPingRoundTripper struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingPingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	close(b.started)
+	<-req.Context().Done()
+	<-b.release
+	return nil, req.Context().Err()
 }
