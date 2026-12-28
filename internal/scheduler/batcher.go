@@ -143,38 +143,73 @@ func (b *DynamicBatcher) Start(parentCtx context.Context) {
 // repeated calls: every caller blocks until both the collection loop and all
 // dispatched batch handlers have finished.
 func (b *DynamicBatcher) Stop() {
+	_ = b.Shutdown(context.Background())
+}
+
+// Shutdown gracefully and terminally stops the dynamic batcher, draining remaining
+// queued items while keeping dispatchCtx live until ctx expires or shutdown finishes.
+// If ctx expires before completion, dispatchCtx is cancelled immediately to abort
+// in-flight handlers and unblock terminal cleanup of remaining queued requests, and
+// Shutdown returns ctx.Err() without blocking on handlers that ignore cancellation.
+//
+// Shutdown is safe for concurrent and repeated calls (including mixed calls with Stop).
+// A nil ctx is normalized to context.Background().
+func (b *DynamicBatcher) Shutdown(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	b.lifecycleMu.Lock()
+	var (
+		done   chan struct{}
+		cancel context.CancelFunc
+	)
 	switch b.state {
 	case stateIdle:
 		b.state = stateStopped
 		close(b.stopCh)
 		close(b.doneCh)
 		b.lifecycleMu.Unlock()
-		return
+		return nil
 	case stateRunning:
 		b.state = stateStopping
 		close(b.stopCh)
+		done = b.doneCh
+		cancel = b.dispatchCancel
+		go func() {
+			// Enforce shutdown boundary: wait for collection loop exit before waiting on
+			// dispatched handlers so no new dispatchWG.Add(1) can race with dispatchWG.Wait().
+			b.loopWG.Wait()
+			b.dispatchWG.Wait()
+
+			if b.dispatchCancel != nil {
+				b.dispatchCancel()
+			}
+
+			b.lifecycleMu.Lock()
+			b.state = stateStopped
+			close(b.doneCh)
+			b.lifecycleMu.Unlock()
+		}()
 		b.lifecycleMu.Unlock()
-	case stateStopping, stateStopped:
-		done := b.doneCh
+	case stateStopping:
+		done = b.doneCh
+		cancel = b.dispatchCancel
 		b.lifecycleMu.Unlock()
-		<-done
-		return
+	case stateStopped:
+		b.lifecycleMu.Unlock()
+		return nil
 	}
 
-	// Enforce shutdown boundary: wait for collection loop exit before waiting on
-	// dispatched handlers so no new dispatchWG.Add(1) can race with dispatchWG.Wait().
-	b.loopWG.Wait()
-	b.dispatchWG.Wait()
-
-	if b.dispatchCancel != nil {
-		b.dispatchCancel()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		if cancel != nil {
+			cancel()
+		}
+		return ctx.Err()
 	}
-
-	b.lifecycleMu.Lock()
-	b.state = stateStopped
-	close(b.doneCh)
-	b.lifecycleMu.Unlock()
 }
 
 // UpdateConfig safely hot-reloads batching parameters for subsequent collection cycles.
@@ -425,32 +460,40 @@ func (b *DynamicBatcher) dispatchBatch(batch []*Request, batchPtr *[]*Request) {
 	go func(items []*Request, ptr *[]*Request) {
 		defer b.dispatchWG.Done()
 		defer b.releaseSlot()
-		defer func() {
-			// Zero out references to avoid memory leaks before returning to pool.
-			for i := range items {
-				items[i] = nil
-			}
-			*ptr = items[:0]
-			b.slicePool.Put(ptr)
-		}()
-
-		if b.handler == nil {
-			for _, req := range items {
-				req.CompleteWithError(ErrNilBatchHandler)
-			}
-			return
-		}
-
-		if err := b.handler(ctx, items); err != nil {
-			for _, req := range items {
-				req.CompleteWithError(err)
-			}
-		}
+		b.invokeHandlerSync(ctx, items, ptr)
 	}(batch, batchPtr)
+}
+
+func (b *DynamicBatcher) invokeHandlerSync(ctx context.Context, items []*Request, ptr *[]*Request) {
+	defer func() {
+		// Zero out references to avoid memory leaks before returning to pool.
+		for i := range items {
+			items[i] = nil
+		}
+		*ptr = items[:0]
+		b.slicePool.Put(ptr)
+	}()
+
+	if b.handler == nil {
+		for _, req := range items {
+			req.CompleteWithError(ErrNilBatchHandler)
+		}
+		return
+	}
+
+	if err := b.handler(ctx, items); err != nil {
+		for _, req := range items {
+			req.CompleteWithError(err)
+		}
+	}
 }
 
 // drainRemaining flushes any requests still in the queue during shutdown,
 // grouping them into batches up to the configured MaxBatchSize.
+// During normal draining it respects MaxInFlightBatches via b.sem. If dispatchCtx
+// is cancelled (shutdown deadline expired), it bypasses b.sem and invokes the
+// handler synchronously so remaining queued requests receive terminal cleanup
+// without spawning unbounded goroutines or stranding requests behind stuck handlers.
 func (b *DynamicBatcher) drainRemaining() {
 	cfg := b.snapshotConfig()
 	maxSize := cfg.MaxBatchSize
@@ -458,6 +501,7 @@ func (b *DynamicBatcher) drainRemaining() {
 		maxSize = 16
 	}
 
+	dispatchCtx := b.dispatchCtx
 	for {
 		batchPtr := b.slicePool.Get().(*[]*Request)
 		batch := (*batchPtr)[:0]
@@ -476,8 +520,25 @@ func (b *DynamicBatcher) drainRemaining() {
 			return
 		}
 
-		// Bound concurrency during shutdown draining as well.
-		b.sem <- struct{}{}
-		b.dispatchBatch(batch, batchPtr)
+		if dispatchCtx.Err() != nil {
+			b.invokeHandlerSync(dispatchCtx, batch, batchPtr)
+			continue
+		}
+
+		select {
+		case b.sem <- struct{}{}:
+			// Re-check cancellation after winning the select: when both b.sem and
+			// dispatchCtx.Done() are ready, Go chooses pseudo-randomly. Release the
+			// acquired slot immediately and run synchronous cleanup instead of
+			// spawning another async dispatch goroutine.
+			if dispatchCtx.Err() != nil {
+				b.releaseSlot()
+				b.invokeHandlerSync(dispatchCtx, batch, batchPtr)
+				continue
+			}
+			b.dispatchBatch(batch, batchPtr)
+		case <-dispatchCtx.Done():
+			b.invokeHandlerSync(dispatchCtx, batch, batchPtr)
+		}
 	}
 }
