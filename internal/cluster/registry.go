@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -258,6 +259,18 @@ const (
 	healthStopped
 )
 
+type syncLifecycleState int
+
+const (
+	syncIdle syncLifecycleState = iota
+	syncRunning
+	syncStopping
+	syncStopped
+
+	defaultSyncBackoffBase = 50 * time.Millisecond
+	defaultSyncBackoffMax  = 2 * time.Second
+)
+
 // ClusterRegistry manages all registered inference backends and background health checks.
 type ClusterRegistry struct {
 	mu               sync.RWMutex
@@ -287,6 +300,20 @@ type ClusterRegistry struct {
 	healthCancel         context.CancelFunc
 	healthDone           chan struct{}
 	healthWG             sync.WaitGroup
+
+	// Membership revision guarded by c.mu.
+	lastAppliedRevision uint64
+
+	// Membership sync lifecycle guarded by syncMu. Never hold syncMu with mu, healthMu, clientMu, or retryMu.
+	syncMu          sync.Mutex
+	syncState       syncLifecycleState
+	syncCancel      context.CancelFunc
+	syncDone        chan struct{}
+	syncWG          sync.WaitGroup
+	syncBackoffBase time.Duration
+	syncBackoffMax  time.Duration
+	syncRandFloat   func() float64
+	syncLastErr     error
 }
 
 // NewClusterRegistry creates a new cluster manager.
@@ -317,6 +344,10 @@ func NewClusterRegistry(ring *router.HashRing, metrics *telemetry.MetricsCollect
 		healthMaxConcurrency: defaultHealthMaxConcurrency,
 		healthState:          healthIdle,
 		healthDone:           make(chan struct{}),
+		syncState:            syncIdle,
+		syncDone:             make(chan struct{}),
+		syncBackoffBase:      defaultSyncBackoffBase,
+		syncBackoffMax:       defaultSyncBackoffMax,
 		retryPolicy:          DefaultRetryPolicy(),
 		retryBudget:          newRetryBudget(DefaultRetryPolicy()),
 	}
@@ -768,35 +799,425 @@ func (c *ClusterRegistry) StartHealthChecks(ctx context.Context) {
 	}(healthCtx, interval, healthCancel)
 }
 
-// Stop terminally stops the background health check loop and cancels any in-flight
-// worker ping. Stop is safe for concurrent and repeated calls: every caller blocks
-// until shutdown is complete.
+// Stop terminally stops background health checks and membership synchronization,
+// cancelling any in-flight worker ping or store watch. Stop is safe for
+// concurrent and repeated calls: every caller blocks until both loops finish.
 func (c *ClusterRegistry) Stop() {
+	healthCancel, waitHealth := c.beginStopHealthChecks()
+	syncCancel, waitSync := c.beginStopMembershipSync()
+	if healthCancel != nil {
+		healthCancel()
+	}
+	if syncCancel != nil {
+		syncCancel()
+	}
+	waitHealth()
+	waitSync()
+}
+
+func (c *ClusterRegistry) beginStopHealthChecks() (context.CancelFunc, func()) {
 	c.healthMu.Lock()
 	switch c.healthState {
 	case healthIdle:
 		c.healthState = healthStopped
 		close(c.healthDone)
 		c.healthMu.Unlock()
-		return
+		return nil, func() {}
 	case healthRunning:
 		c.healthState = healthStopping
 		cancel := c.healthCancel
 		c.healthMu.Unlock()
-		cancel()
+		return cancel, func() {
+			c.healthWG.Wait()
+			c.healthMu.Lock()
+			c.healthState = healthStopped
+			close(c.healthDone)
+			c.healthMu.Unlock()
+		}
 	case healthStopping, healthStopped:
 		done := c.healthDone
 		c.healthMu.Unlock()
-		<-done
+		return nil, func() { <-done }
+	default:
+		c.healthMu.Unlock()
+		return nil, func() {}
+	}
+}
+
+func (c *ClusterRegistry) beginStopMembershipSync() (context.CancelFunc, func()) {
+	c.syncMu.Lock()
+	switch c.syncState {
+	case syncIdle:
+		c.syncState = syncStopped
+		close(c.syncDone)
+		c.syncMu.Unlock()
+		return nil, func() {}
+	case syncRunning:
+		c.syncState = syncStopping
+		cancel := c.syncCancel
+		c.syncMu.Unlock()
+		return cancel, func() {
+			c.syncWG.Wait()
+			c.syncMu.Lock()
+			c.syncState = syncStopped
+			close(c.syncDone)
+			c.syncMu.Unlock()
+		}
+	case syncStopping, syncStopped:
+		done := c.syncDone
+		c.syncMu.Unlock()
+		return nil, func() { <-done }
+	default:
+		c.syncMu.Unlock()
+		return nil, func() {}
+	}
+}
+
+// LastAppliedRevision returns the highest membership revision applied to this registry.
+func (c *ClusterRegistry) LastAppliedRevision() uint64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.lastAppliedRevision
+}
+
+// LastSyncError returns the most recent membership synchronization or
+// reconciliation error, or nil when the last operation succeeded.
+func (c *ClusterRegistry) LastSyncError() error {
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
+	return c.syncLastErr
+}
+
+func (c *ClusterRegistry) setSyncError(err error) {
+	c.syncMu.Lock()
+	c.syncLastErr = err
+	c.syncMu.Unlock()
+}
+
+// ApplyMembershipSnapshot atomically reconciles the registry with a desired
+// membership snapshot sorted by WorkerID. Stale snapshots (revision <=
+// lastAppliedRevision) are ignored. When an existing worker's endpoint/capacity
+// matches, its pointer and local runtime state (breaker, active requests, KV cache)
+// are preserved. Changing URL, MaxConcurrent, or IsMock on a draining worker is
+// rejected with ErrWorkerDraining without applying any partial changes.
+func (c *ClusterRegistry) ApplyMembershipSnapshot(members []MemberRecord, revision uint64) error {
+	sorted := make([]MemberRecord, len(members))
+	copy(sorted, members)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].ID < sorted[j].ID
+	})
+	for _, rec := range sorted {
+		if err := validateMemberRecord(rec); err != nil {
+			return err
+		}
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if revision <= c.lastAppliedRevision && (revision > 0 || c.lastAppliedRevision > 0) {
+		return nil
+	}
+
+	// Validate all drain-replacement constraints before mutating any state so
+	// concurrent routing never sees a partially applied snapshot.
+	for _, rec := range sorted {
+		if existing, ok := c.workers[rec.ID]; ok && existing.IsDraining() {
+			if existing.URL != rec.URL ||
+				existing.MaxConcurrent != effectiveMaxConcurrent(rec.MaxConcurrent) ||
+				existing.IsMock != rec.IsMock {
+				return fmt.Errorf("worker %s: %w", rec.ID, ErrWorkerDraining)
+			}
+		}
+	}
+
+	desired := make(map[string]struct{}, len(sorted))
+	for _, rec := range sorted {
+		desired[rec.ID] = struct{}{}
+		c.applyMemberLocked(rec)
+	}
+
+	for id := range c.workers {
+		if _, keep := desired[id]; !keep {
+			c.removeWorkerLocked(id)
+		}
+	}
+
+	c.lastAppliedRevision = revision
+	return nil
+}
+
+// ApplyMembershipEvent atomically applies a single monotonic membership event.
+// Stale or duplicate events (ev.Revision <= lastAppliedRevision) are ignored.
+func (c *ClusterRegistry) ApplyMembershipEvent(ev MembershipEvent) error {
+	switch ev.Type {
+	case MembershipPut:
+		if err := validateMemberRecord(ev.Record); err != nil {
+			return err
+		}
+	case MembershipDelete:
+		if strings.TrimSpace(ev.Record.ID) == "" {
+			return fmt.Errorf("%w: empty worker ID", ErrInvalidWorker)
+		}
+	case MembershipReset:
+		return ErrRevisionCompacted
+	default:
+		return fmt.Errorf("unknown membership event type %q", ev.Type)
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if ev.Revision <= c.lastAppliedRevision {
+		return nil
+	}
+
+	switch ev.Type {
+	case MembershipPut:
+		if existing, ok := c.workers[ev.Record.ID]; ok && existing.IsDraining() {
+			if existing.URL != ev.Record.URL ||
+				existing.MaxConcurrent != effectiveMaxConcurrent(ev.Record.MaxConcurrent) ||
+				existing.IsMock != ev.Record.IsMock {
+				return fmt.Errorf("worker %s: %w", ev.Record.ID, ErrWorkerDraining)
+			}
+		}
+		c.applyMemberLocked(ev.Record)
+	case MembershipDelete:
+		c.removeWorkerLocked(ev.Record.ID)
+	}
+
+	c.lastAppliedRevision = ev.Revision
+	return nil
+}
+
+func (c *ClusterRegistry) applyMemberLocked(rec MemberRecord) {
+	effMax := effectiveMaxConcurrent(rec.MaxConcurrent)
+	if existing, ok := c.workers[rec.ID]; ok {
+		if existing.URL == rec.URL && existing.MaxConcurrent == effMax && existing.IsMock == rec.IsMock {
+			// Preserve exact *WorkerNode pointer and all local runtime state.
+			existing.SetDraining(rec.Draining)
+			return
+		}
+		replacement := NewWorkerNode(rec.ID, rec.URL, effMax, rec.IsMock)
+		replacement.SetDraining(rec.Draining)
+		replacement.Breaker.MarkHealthyNow()
+		c.workers[rec.ID] = replacement
+		for i, item := range c.workerList {
+			if item.WorkerID == rec.ID {
+				c.workerList[i] = replacement
+				break
+			}
+		}
 		return
 	}
 
-	c.healthWG.Wait()
+	node := NewWorkerNode(rec.ID, rec.URL, effMax, rec.IsMock)
+	node.SetDraining(rec.Draining)
+	node.Breaker.MarkHealthyNow()
+	c.workers[rec.ID] = node
+	c.workerList = append(c.workerList, node)
+	c.ring.AddWorker(rec.ID)
+}
 
-	c.healthMu.Lock()
-	c.healthState = healthStopped
-	close(c.healthDone)
-	c.healthMu.Unlock()
+func (c *ClusterRegistry) removeWorkerLocked(workerID string) {
+	if _, exists := c.workers[workerID]; !exists {
+		return
+	}
+	delete(c.workers, workerID)
+	capHint := len(c.workerList) - 1
+	if capHint < 0 {
+		capHint = 0
+	}
+	newList := make([]*WorkerNode, 0, capHint)
+	for _, w := range c.workerList {
+		if w.WorkerID != workerID {
+			newList = append(newList, w)
+		}
+	}
+	c.workerList = newList
+	c.ring.RemoveWorker(workerID)
+}
+
+// StartMembershipSync starts reconciling desired worker membership from store.
+// It performs an initial List snapshot, then watches for incremental updates,
+// reconnecting with bounded exponential backoff and jitter on disconnects and
+// falling back to List on ErrRevisionCompacted. Store outages retain
+// last-known-good local membership. Shutdown is integrated with Stop().
+func (c *ClusterRegistry) StartMembershipSync(ctx context.Context, store MembershipStore) error {
+	if store == nil {
+		return ErrNilMembershipStore
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	c.syncMu.Lock()
+	switch c.syncState {
+	case syncStopping, syncStopped:
+		c.syncMu.Unlock()
+		return ErrRegistryStopped
+	case syncRunning:
+		c.syncMu.Unlock()
+		return ErrSyncAlreadyRunning
+	}
+
+	syncCtx, syncCancel := context.WithCancel(ctx)
+	c.syncCancel = syncCancel
+	c.syncState = syncRunning
+	c.syncWG.Add(1)
+	c.syncMu.Unlock()
+
+	go c.runMembershipSyncLoop(syncCtx, syncCancel, store)
+	return nil
+}
+
+func (c *ClusterRegistry) syncBackoffDelay(attempt int) time.Duration {
+	c.syncMu.Lock()
+	base := c.syncBackoffBase
+	maxDelay := c.syncBackoffMax
+	jitterFn := c.syncRandFloat
+	c.syncMu.Unlock()
+
+	if base <= 0 {
+		base = defaultSyncBackoffBase
+	}
+	if maxDelay <= 0 {
+		maxDelay = defaultSyncBackoffMax
+	}
+	if maxDelay < base {
+		maxDelay = base
+	}
+
+	capDelay := base
+	for i := 1; i < attempt; i++ {
+		if capDelay >= maxDelay/2 {
+			capDelay = maxDelay
+			break
+		}
+		capDelay *= 2
+	}
+	if capDelay > maxDelay {
+		capDelay = maxDelay
+	}
+	if jitterFn == nil {
+		jitterFn = rand.Float64
+	}
+	f := jitterFn()
+	if math.IsNaN(f) || f < 0 {
+		f = 0
+	} else if f > 1 {
+		f = 1
+	}
+	return time.Duration(f * float64(capDelay))
+}
+
+func (c *ClusterRegistry) runMembershipSyncLoop(ctx context.Context, cancel context.CancelFunc, store MembershipStore) {
+	defer c.syncWG.Done()
+	defer cancel()
+
+	needResync := true
+	attempt := 0
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+
+		if needResync {
+			members, rev, err := store.List(ctx)
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				c.setSyncError(err)
+				attempt++
+				if waitErr := waitWithContext(ctx, c.syncBackoffDelay(attempt)); waitErr != nil {
+					return
+				}
+				continue
+			}
+			if err := c.ApplyMembershipSnapshot(members, rev); err != nil {
+				// Never mark resync complete or start watching from an unapplied snapshot;
+				// retain last-known-good membership, expose the error, and retry with backoff.
+				c.setSyncError(err)
+				attempt++
+				if waitErr := waitWithContext(ctx, c.syncBackoffDelay(attempt)); waitErr != nil {
+					return
+				}
+				continue
+			}
+			c.setSyncError(nil)
+			needResync = false
+			attempt = 0
+		}
+
+		watchCtx, watchCancel := context.WithCancel(ctx)
+		ch, err := store.Watch(watchCtx, c.LastAppliedRevision())
+		if err != nil {
+			watchCancel()
+			if ctx.Err() != nil {
+				return
+			}
+			c.setSyncError(err)
+			if errors.Is(err, ErrRevisionCompacted) {
+				needResync = true
+				attempt = 0
+				continue
+			}
+			attempt++
+			if waitErr := waitWithContext(ctx, c.syncBackoffDelay(attempt)); waitErr != nil {
+				return
+			}
+			continue
+		}
+
+		progressed := false
+	watchLoop:
+		for {
+			select {
+			case <-ctx.Done():
+				watchCancel()
+				return
+			case ev, ok := <-ch:
+				if !ok {
+					break watchLoop
+				}
+				if ev.Type == MembershipReset {
+					needResync = true
+					progressed = true
+					break watchLoop
+				}
+				if err := c.ApplyMembershipEvent(ev); err != nil {
+					// Stop consuming subsequent events so a failed event cannot be
+					// permanently bypassed by a later revision. Re-watch from
+					// LastAppliedRevision after backoff.
+					c.setSyncError(err)
+					if errors.Is(err, ErrRevisionCompacted) {
+						needResync = true
+						progressed = true
+					}
+					break watchLoop
+				}
+				c.setSyncError(nil)
+				progressed = true
+			}
+		}
+		watchCancel()
+
+		if ctx.Err() != nil {
+			return
+		}
+		if progressed {
+			attempt = 0
+		} else {
+			attempt++
+		}
+		if !needResync {
+			if waitErr := waitWithContext(ctx, c.syncBackoffDelay(attempt)); waitErr != nil {
+				return
+			}
+		}
+	}
 }
 
 // SetHealthCheckConfig configures health-check interval, per-worker timeout,
