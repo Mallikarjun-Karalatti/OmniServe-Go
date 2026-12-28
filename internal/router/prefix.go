@@ -2,6 +2,7 @@ package router
 
 import (
 	"strings"
+	"unicode/utf8"
 
 	"omniserve/internal/scheduler"
 )
@@ -10,7 +11,20 @@ const (
 	// FNV-1a 64-bit constants
 	fnvOffsetBasis uint64 = 14695981039346656037
 	fnvPrime       uint64 = 1099511628211
+
+	maxPrefixBytes = 256
 )
+
+func truncatePrefixUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
+}
 
 // ExtractPrefix extracts the system prompt or common conversation prefix from messages or raw prompt.
 func ExtractPrefix(messages []scheduler.ChatMessage, rawPrompt string) string {
@@ -25,20 +39,13 @@ func ExtractPrefix(messages []scheduler.ChatMessage, rawPrompt string) string {
 	if len(messages) > 0 {
 		firstContent := strings.TrimSpace(messages[0].Content)
 		if len(firstContent) > 0 {
-			// Take up to the first 256 runes/characters as prompt prefix
-			if len(firstContent) > 256 {
-				return firstContent[:256]
-			}
-			return firstContent
+			return truncatePrefixUTF8(firstContent, maxPrefixBytes)
 		}
 	}
 
 	// Fallback to raw prompt prefix
 	trimmed := strings.TrimSpace(rawPrompt)
-	if len(trimmed) > 256 {
-		return trimmed[:256]
-	}
-	return trimmed
+	return truncatePrefixUTF8(trimmed, maxPrefixBytes)
 }
 
 // HashPrefix computes a 64-bit FNV-1a hash of the prefix string.
