@@ -160,3 +160,25 @@ func TestHashRingFailoverTraversal(t *testing.T) {
 		}
 	}
 }
+
+func TestHashRingGetWorkerPrimaryFastPath(t *testing.T) {
+	hr := NewHashRing(64)
+	hr.AddWorker("Worker-1")
+	hr.AddWorker("Worker-2")
+	hr.AddWorker("Worker-3")
+
+	const hash uint64 = 0x9e3779b97f4a7c15
+	expected, err := hr.GetWorker(hash, nil)
+	if err != nil {
+		t.Fatalf("GetWorker failed: %v", err)
+	}
+
+	calls := 0
+	got, err := hr.GetWorker(hash, func(id string) bool {
+		calls++
+		return true
+	})
+	if err != nil || got != expected || calls != 1 {
+		t.Fatalf("expected primary %s in 1 filter call, got %s (calls=%d err=%v)", expected, got, calls, err)
+	}
+}

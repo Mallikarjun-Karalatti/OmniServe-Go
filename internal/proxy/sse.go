@@ -30,9 +30,18 @@ func GetBuffer() *bytes.Buffer {
 	return buf
 }
 
-// PutBuffer returns a buffer to sync.Pool.
+const maxPooledBufferCap = 64 * 1024
+
+// PutBuffer returns a buffer to sync.Pool, discarding oversized buffers so
+// outlier responses cannot pin large allocations indefinitely.
 func PutBuffer(buf *bytes.Buffer) {
+	if buf == nil {
+		return
+	}
 	buf.Reset()
+	if buf.Cap() > maxPooledBufferCap {
+		return
+	}
 	bufferPool.Put(buf)
 }
 

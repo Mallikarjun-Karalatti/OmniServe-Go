@@ -291,6 +291,12 @@ func (cb *CircuitBreaker) Trip() {
 	cb.probeInFlight = false
 }
 
+const (
+	// defaultMaxKVCacheEntries bounds per-worker simulated KV-cache tracking to
+	// prevent unbounded memory growth under high-cardinality prefix traffic.
+	defaultMaxKVCacheEntries = 10000
+)
+
 // WorkerNode represents a single GPU inference backend (vLLM, Ollama, or high-fidelity mock).
 type WorkerNode struct {
 	WorkerID       string
@@ -309,8 +315,11 @@ type WorkerNode struct {
 	draining         atomic.Bool // Administrative drain flag, independent of circuit breaker.
 
 	// KV-Cache tracking
-	kvMu    sync.RWMutex
-	kvCache map[uint64]time.Time
+	kvMu       sync.RWMutex
+	kvCache    map[uint64]time.Time
+	kvOrder    []uint64
+	kvHead     int
+	maxKVCache int
 }
 
 // NewWorkerNode creates a worker node representation.
@@ -325,6 +334,7 @@ func NewWorkerNode(id string, url string, maxConcurrent int64, isMock bool) *Wor
 		Breaker:       NewCircuitBreaker(5),
 		IsMock:        isMock,
 		kvCache:       make(map[uint64]time.Time),
+		maxKVCache:    defaultMaxKVCacheEntries,
 	}
 }
 
@@ -339,14 +349,36 @@ func (w *WorkerNode) CheckKVCache(prefixHash uint64) bool {
 	return found
 }
 
-// StoreKVCache records a prefix hash in worker's KV cache.
+// StoreKVCache records a prefix hash in worker's bounded KV cache using simple
+// FIFO eviction once maxKVCache entries are stored. Updating an existing key
+// refreshes its timestamp without evicting another entry.
 func (w *WorkerNode) StoreKVCache(prefixHash uint64) {
 	if prefixHash == 0 {
 		return
 	}
 	w.kvMu.Lock()
 	defer w.kvMu.Unlock()
-	w.kvCache[prefixHash] = time.Now()
+
+	now := time.Now()
+	if _, exists := w.kvCache[prefixHash]; exists {
+		w.kvCache[prefixHash] = now
+		return
+	}
+
+	limit := w.maxKVCache
+	if limit <= 0 {
+		limit = defaultMaxKVCacheEntries
+		w.maxKVCache = limit
+	}
+	if len(w.kvCache) >= limit {
+		oldest := w.kvOrder[w.kvHead]
+		delete(w.kvCache, oldest)
+		w.kvOrder[w.kvHead] = prefixHash
+		w.kvHead = (w.kvHead + 1) % len(w.kvOrder)
+	} else {
+		w.kvOrder = append(w.kvOrder, prefixHash)
+	}
+	w.kvCache[prefixHash] = now
 }
 
 // SetDraining updates the administrative drain flag independently of circuit-breaker

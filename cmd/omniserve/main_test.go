@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"testing"
 	"time"
@@ -240,5 +241,42 @@ func TestParseWorkerURLs(t *testing.T) {
 
 	if _, err := parseWorkerURLs(" , , "); err == nil {
 		t.Fatal("expected error for separator-only worker URLs")
+	}
+}
+
+func TestValidateLoopbackAddr(t *testing.T) {
+	valid := []string{"127.0.0.1:6060", "localhost:6060", "LOCALHOST:0", "[::1]:6060"}
+	for _, addr := range valid {
+		if err := validateLoopbackAddr(addr); err != nil {
+			t.Errorf("expected %q to be valid loopback addr, got error: %v", addr, err)
+		}
+	}
+
+	invalid := []string{"", ":6060", "0.0.0.0:6060", "[::]:6060", "192.168.1.10:6060", "example.com:6060", "127.0.0.1", "127.0.0.1:99999"}
+	for _, addr := range invalid {
+		if err := validateLoopbackAddr(addr); err == nil {
+			t.Errorf("expected %q to be rejected as non-loopback or invalid", addr)
+		}
+	}
+}
+
+func TestNewPprofServerUsesDedicatedMux(t *testing.T) {
+	srv, err := newPprofServer("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("newPprofServer failed: %v", err)
+	}
+	if srv.Handler == nil || srv.Handler == http.DefaultServeMux {
+		t.Fatal("expected dedicated non-default mux for pprof server")
+	}
+	if _, err := newPprofServer("0.0.0.0:6060"); err == nil {
+		t.Fatal("expected non-loopback pprof address to be rejected")
+	}
+
+	for _, path := range []string{"/debug/pprof/", "/debug/pprof/heap", "/debug/pprof/goroutine", "/debug/pprof/allocs", "/debug/pprof/block", "/debug/pprof/mutex", "/debug/pprof/threadcreate"} {
+		rr := httptest.NewRecorder()
+		srv.Handler.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, path, nil))
+		if rr.Code != http.StatusOK {
+			t.Errorf("GET %s: expected 200, got %d", path, rr.Code)
+		}
 	}
 }

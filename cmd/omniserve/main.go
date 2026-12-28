@@ -7,8 +7,10 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/pprof"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -133,8 +135,51 @@ func parseWorkerURLs(raw string) ([]string, error) {
 	return urls, nil
 }
 
+func validateLoopbackAddr(addr string) error {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid -pprof-addr %q: %w", addr, err)
+	}
+	if portStr == "" {
+		return fmt.Errorf("invalid -pprof-addr %q: port is required", addr)
+	}
+	if port, err := strconv.Atoi(portStr); err != nil || port < 0 || port > 65535 {
+		return fmt.Errorf("invalid -pprof-addr %q: invalid port %q", addr, portStr)
+	}
+	if strings.EqualFold(host, "localhost") {
+		return nil
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("invalid -pprof-addr %q: host must be localhost or a loopback IP", addr)
+	}
+	return nil
+}
+
+func newPprofServer(addr string) (*http.Server, error) {
+	if err := validateLoopbackAddr(addr); err != nil {
+		return nil, err
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	for _, profile := range []string{"allocs", "block", "goroutine", "heap", "mutex", "threadcreate"} {
+		mux.Handle("/debug/pprof/"+profile, pprof.Handler(profile))
+	}
+	return &http.Server{
+		Addr:        addr,
+		Handler:     mux,
+		ReadTimeout: 15 * time.Second,
+		IdleTimeout: 60 * time.Second,
+	}, nil
+}
+
 func main() {
 	port := flag.Int("port", 8081, "Port for OmniServe-Go HTTP gateway (default 8081)")
+	pprofAddr := flag.String("pprof-addr", "", "Optional localhost-only pprof listen address (e.g. 127.0.0.1:6060; disabled when empty)")
 	maxBatchSize := flag.Int("batch-size", 16, "Maximum dynamic batch size (default 16)")
 	batchTimeoutMs := flag.Int("batch-timeout-ms", 10, "Batch timeout window in milliseconds (default 10ms)")
 	queueCapacity := flag.Int("queue-capacity", 2048, "Maximum bounded queue capacity before 429 backpressure (default 2048)")
@@ -246,6 +291,21 @@ func main() {
 	mux := http.NewServeMux()
 	proxyHandler.RegisterRoutes(mux)
 
+	var pprofServer *http.Server
+	if strings.TrimSpace(*pprofAddr) != "" {
+		srv, err := newPprofServer(strings.TrimSpace(*pprofAddr))
+		if err != nil {
+			log.Fatalf("%v\n", err)
+		}
+		pprofServer = srv
+		go func() {
+			log.Printf("OmniServe-Go pprof server listening on http://%s/debug/pprof/\n", pprofServer.Addr)
+			if err := pprofServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				log.Printf("pprof server stopped with error: %v\n", err)
+			}
+		}()
+	}
+
 	server := newHTTPServer(fmt.Sprintf(":%d", *port), proxy.WithCORS(mux), rootCtx)
 
 	// Channel to catch interrupt signals for graceful termination
@@ -278,6 +338,13 @@ func main() {
 	}
 	if batcherErr != nil {
 		log.Printf("Batcher shutdown error: %v\n", batcherErr)
+	}
+	if pprofServer != nil {
+		pprofCtx, pprofCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if err := pprofServer.Shutdown(pprofCtx); err != nil {
+			_ = pprofServer.Close()
+		}
+		pprofCancel()
 	}
 
 	log.Println("OmniServe-Go shutdown complete. Goodbye!")

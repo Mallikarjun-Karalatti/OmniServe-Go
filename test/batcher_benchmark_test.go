@@ -66,7 +66,8 @@ func BenchmarkDirectForwarding(b *testing.B) {
 	})
 }
 
-// BenchmarkDynamicBatching measures throughput with 10ms dynamic batching.
+// BenchmarkDynamicBatching measures batching throughput with sustained concurrency
+// above MaxBatchSize so batches fill by size instead of stalling on the batch timer.
 func BenchmarkDynamicBatching(b *testing.B) {
 	metrics := telemetry.NewMetricsCollector()
 	ring := router.NewHashRing(64)
@@ -99,6 +100,7 @@ func BenchmarkDynamicBatching(b *testing.B) {
 	batcher.Start(ctx)
 	defer batcher.Stop()
 
+	b.SetParallelism(16) // 16 * GOMAXPROCS in-flight requests to saturate MaxBatchSize=32
 	b.ResetTimer()
 	b.ReportAllocs()
 
@@ -115,6 +117,9 @@ func BenchmarkDynamicBatching(b *testing.B) {
 			<-respCh
 		}
 	})
+
+	snap := metrics.Snapshot()
+	b.ReportMetric(snap.AverageBatchSize, "req/batch")
 }
 
 // BenchmarkPrefixConsistentHashRouting measures prefix extraction and hash ring mapping.

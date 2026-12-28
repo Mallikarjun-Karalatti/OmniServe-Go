@@ -147,10 +147,17 @@ func (hr *HashRing) GetWorker(prefixHash uint64, isHealthy func(workerID string)
 		return hr.nodeMap[hash], nil
 	}
 
+	// Fast path: check primary worker before allocating a visited map.
+	primaryID := hr.nodeMap[hr.ring[idx]]
+	if isHealthy(primaryID) {
+		return primaryID, nil
+	}
+
 	// Traverse clockwise to find the first healthy worker
-	checked := make(map[string]bool)
+	checked := make(map[string]bool, len(hr.workers))
+	checked[primaryID] = true
 	n := len(hr.ring)
-	for i := 0; i < n; i++ {
+	for i := 1; i < n; i++ {
 		currIdx := (idx + i) % n
 		hash := hr.ring[currIdx]
 		workerID := hr.nodeMap[hash]

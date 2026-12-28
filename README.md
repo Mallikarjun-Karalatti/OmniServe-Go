@@ -182,6 +182,7 @@ make build-all
 | `-max-inflight` | `0` | Optional gateway-wide admission limit (`0` disables) |
 | `-max-attempts` | `1` | Maximum upstream attempts including initial attempt (`1` disables retries) |
 | `-shutdown-timeout` | `10s` | Shared graceful shutdown deadline |
+| `-pprof-addr` | `""` | Optional localhost-only `pprof` listener (e.g. `127.0.0.1:6060`; non-loopback rejected, disabled by default) |
 
 ### Verification & Benchmarks
 
@@ -190,6 +191,30 @@ go vet ./...
 make test      # go test -race -count=1 ./...
 make bench     # go test -v -bench=. -benchmem ./test/...
 ```
+
+#### Local Gateway Microbenchmarks (Synthetic / Mock Workers)
+
+Measured on **Apple M3 (8 cores, 16 GiB RAM), `darwin/arm64`, Go `1.26.4`** using `-count=5 -benchmem -benchtime=250ms` (medians of 5 runs):
+
+```bash
+go test -run=^$ -bench='Benchmark(DirectForwarding|DynamicBatching|PrefixConsistentHashRouting|HeapChurnSyncPoolBuffer|HashRingGetWorkerWithFilter|TTFTCollector|WorkerKVCache|PutBufferOversized|ProxyChatCompletionJSON|ProxyChatCompletionSSE)$' -benchmem -count=5 -benchtime=250ms ./test/...
+```
+
+| Benchmark | Before (median) | After (median) | Delta | Alloc / Memory | Notes |
+| :--- | ---: | ---: | ---: | :--- | :--- |
+| `HashRingGetWorkerWithFilter/HealthyPrimary-8` | `25.72 ns/op` | `12.07 ns/op` | **-53.1%** | `0 B/op` | Healthy-primary path avoids constructing and initializing the visited map (baseline already reported `0 B/op`) |
+| `HashRingGetWorkerWithFilter/Failover-8` | `230.80 ns/op` | `196.90 ns/op` | **-14.7%** | `0 B/op` | Visited map pre-sized to worker count |
+| `TTFTCollector-8` | `14.95 ns/op` | `13.18 ns/op` | **-11.8%** | `22 → 0 B/op` | Fixed-size ring buffer replaces slice shift |
+| `DynamicBatching-8` (`31.97 req/batch`) | `1,180 ns/op` | `1,016 ns/op` | -13.9% | `587 B/op`, `3 allocs` | Fixed benchmark saturates `MaxBatchSize=32` (run-to-run variance ~878–1,221 ns) |
+| `DirectForwarding-8` | `714.00 ns/op` | `725.00 ns/op` | +1.5% | `656 B/op`, `5 allocs` | Unchanged (within noise) |
+| `WorkerKVCache-8` (25k-key churn) | `10.76 ns/op` | `106.90 ns/op` | +893.5% | `0 B/op` (capped) | **Intentional memory bound**: 10,000-entry FIFO cap evicts/re-inserts past cap; note `heap_delta_KiB` reported `0` in both runs so this benchmark does not measure a heap reduction (the cap itself is verified by unit test) |
+| `PutBufferOversized-8` (1/16 128 KiB outlier) | `98.23 ns/op` | `500.90 ns/op` | +409.9% | `0 → 8,262 B/op` | **Intentional memory bound**: discards buffers `> 64 KiB` so outliers aren't pinned in `sync.Pool` |
+| `SyncPoolBuffer-8` (normal-sized) | `9.13 ns/op` | `9.58 ns/op` | +4.9% | `0 B/op`, `0 allocs` | Steady-state pooling unaffected |
+| `ProxyChatCompletionJSON-8` | `40.71 ms/op` | `40.04 ms/op` | -1.6% | `~17.9 KB/op`, `84 allocs` | Dominated by mock worker simulated latency |
+| `ProxyChatCompletionSSE-8` | `40.18 ms/op` | `40.01 ms/op` | -0.4% | `~20.6 KB/op`, `96 allocs` | Dominated by mock worker simulated latency |
+
+> *These benchmarks measure Go gateway and scheduler overhead against in-process mock workers — they do **not** represent GPU or real LLM inference performance.*
+
 
 ### Frontend Dev Server
 
