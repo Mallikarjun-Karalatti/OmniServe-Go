@@ -178,6 +178,33 @@ func (w *WorkerNode) StoreKVCache(prefixHash uint64) {
 	w.kvCache[prefixHash] = time.Now()
 }
 
+// HasCapacity reports whether the worker can accept another concurrent request.
+// MaxConcurrent <= 0 is treated as unlimited.
+func (w *WorkerNode) HasCapacity() bool {
+	maxConc := atomic.LoadInt64(&w.MaxConcurrent)
+	if maxConc <= 0 {
+		return true
+	}
+	return atomic.LoadInt64(&w.ActiveRequests) < maxConc
+}
+
+// TryIncActive atomically acquires an active request slot when ActiveRequests is
+// below MaxConcurrent (or MaxConcurrent <= 0 for unlimited). On success it
+// increments both ActiveRequests and TotalRequests and returns true.
+func (w *WorkerNode) TryIncActive() bool {
+	maxConc := atomic.LoadInt64(&w.MaxConcurrent)
+	for {
+		curr := atomic.LoadInt64(&w.ActiveRequests)
+		if maxConc > 0 && curr >= maxConc {
+			return false
+		}
+		if atomic.CompareAndSwapInt64(&w.ActiveRequests, curr, curr+1) {
+			atomic.AddInt64(&w.TotalRequests, 1)
+			return true
+		}
+	}
+}
+
 // IncActive increments active concurrency.
 func (w *WorkerNode) IncActive() {
 	atomic.AddInt64(&w.ActiveRequests, 1)

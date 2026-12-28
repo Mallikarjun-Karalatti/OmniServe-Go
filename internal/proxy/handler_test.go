@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -931,4 +933,435 @@ func TestHandleChatCompletionsTimeoutDistinction(t *testing.T) {
 			t.Fatal("expected active counters balanced to 0")
 		}
 	})
+}
+
+func TestHandleChatCompletionsAdmissionLimitAndRetryAfter(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		name := "non-streaming"
+		if stream {
+			name = "streaming"
+		}
+		t.Run(name, func(t *testing.T) {
+			entered := make(chan struct{}, 2)
+			release := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				entered <- struct{}{}
+				<-release
+				if stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n"))
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"id":"ok","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hi"}}],"usage":{"completion_tokens":1}}`))
+			}))
+			t.Cleanup(func() {
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+				srv.Close()
+			})
+
+			metrics := telemetry.NewMetricsCollector()
+			reg := cluster.NewClusterRegistry(router.NewHashRing(16), metrics)
+			worker := cluster.NewWorkerNode("Worker-1", srv.URL, 16, false)
+			reg.RegisterWorker(worker)
+			q := scheduler.NewBoundedQueue(8, metrics)
+			batcher := scheduler.NewDynamicBatcher(q, scheduler.BatchConfig{MaxBatchSize: 1, BatchTimeout: 5 * time.Millisecond}, reg.ExecuteBatch, metrics)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			batcher.Start(ctx)
+			defer batcher.Stop()
+
+			h := NewProxyHandler(q, reg, metrics, batcher)
+			h.SetMaxInFlightRequests(1)
+
+			done1 := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				var w http.ResponseWriter
+				rec := httptest.NewRecorder()
+				if stream {
+					w = &countingFlushRecorder{ResponseRecorder: rec}
+				} else {
+					w = rec
+				}
+				h.HandleChatCompletions(w, makeChatRequest(t, context.Background(), stream))
+				done1 <- rec
+			}()
+
+			select {
+			case <-entered:
+			case <-time.After(time.Second):
+				t.Fatal("first request never reached upstream")
+			}
+
+			// Second request must be rejected at admission with 429 + Retry-After: 1 before enqueue.
+			rec2 := httptest.NewRecorder()
+			h.HandleChatCompletions(rec2, makeChatRequest(t, context.Background(), stream))
+			if rec2.Code != http.StatusTooManyRequests {
+				t.Fatalf("expected 429 on admission limit, got %d body=%s", rec2.Code, rec2.Body.String())
+			}
+			if got := rec2.Header().Get("Retry-After"); got != "1" {
+				t.Fatalf("expected Retry-After: 1, got %q", got)
+			}
+			if !strings.Contains(rec2.Body.String(), "admission_limit_exceeded") {
+				t.Fatalf("expected admission_limit_exceeded code, got %s", rec2.Body.String())
+			}
+			if q.Len() != 0 {
+				t.Fatalf("expected rejected request not enqueued, got queue len=%d", q.Len())
+			}
+
+			// Pre-cancelled caller while saturated must not receive 429 overload response.
+			canceledCtx, cancelReq := context.WithCancel(context.Background())
+			cancelReq()
+			recCancel := httptest.NewRecorder()
+			h.HandleChatCompletions(recCancel, makeChatRequest(t, canceledCtx, stream))
+			if recCancel.Code == http.StatusTooManyRequests {
+				t.Fatalf("pre-cancelled request should not receive 429, got body=%s", recCancel.Body.String())
+			}
+
+			// Release request 1 and confirm admission slot is returned cleanly.
+			close(release)
+			var rec1 *httptest.ResponseRecorder
+			select {
+			case rec1 = <-done1:
+			case <-time.After(time.Second):
+				t.Fatal("first request did not finish")
+			}
+			if rec1.Code != http.StatusOK {
+				t.Fatalf("expected 200 for first request, got %d body=%s", rec1.Code, rec1.Body.String())
+			}
+			if got := h.inFlightRequests.Load(); got != 0 {
+				t.Fatalf("expected inFlightRequests=0 after completion, got %d", got)
+			}
+
+			var w3 http.ResponseWriter
+			rec3 := httptest.NewRecorder()
+			if stream {
+				w3 = &countingFlushRecorder{ResponseRecorder: rec3}
+			} else {
+				w3 = rec3
+			}
+			h.HandleChatCompletions(w3, makeChatRequest(t, context.Background(), stream))
+			if rec3.Code != http.StatusOK {
+				t.Fatalf("expected 200 after admission slot released, got %d body=%s", rec3.Code, rec3.Body.String())
+			}
+			if got := h.inFlightRequests.Load(); got != 0 {
+				t.Fatalf("expected inFlightRequests=0 after third request, got %d", got)
+			}
+			if metrics.Snapshot().ActiveRequests != 0 {
+				t.Fatalf("expected metrics ActiveRequests=0, got %d", metrics.Snapshot().ActiveRequests)
+			}
+		})
+	}
+}
+
+func TestHandleChatCompletionsOverloadRetryAfterHeaders(t *testing.T) {
+	t.Run("queue full returns 429 with Retry-After", func(t *testing.T) {
+		metrics := telemetry.NewMetricsCollector()
+		reg := cluster.NewClusterRegistry(router.NewHashRing(16), metrics)
+		q := scheduler.NewBoundedQueue(1, metrics)
+		batcher := scheduler.NewDynamicBatcher(q, scheduler.DefaultBatchConfig(), reg.ExecuteBatch, metrics)
+		h := NewProxyHandler(q, reg, metrics, batcher)
+
+		if err := q.Push(&scheduler.Request{ID: "fill"}); err != nil {
+			t.Fatalf("fill push failed: %v", err)
+		}
+
+		rr := httptest.NewRecorder()
+		h.HandleChatCompletions(rr, makeChatRequest(t, context.Background(), false))
+		if rr.Code != http.StatusTooManyRequests || rr.Header().Get("Retry-After") != "1" {
+			t.Fatalf("expected 429 + Retry-After: 1, got code=%d retry-after=%q body=%s",
+				rr.Code, rr.Header().Get("Retry-After"), rr.Body.String())
+		}
+		if h.inFlightRequests.Load() != 0 || metrics.Snapshot().ActiveRequests != 0 {
+			t.Fatal("expected admission and active counters balanced to 0")
+		}
+	})
+
+	t.Run("queue closed returns 503 with Retry-After", func(t *testing.T) {
+		metrics := telemetry.NewMetricsCollector()
+		reg := cluster.NewClusterRegistry(router.NewHashRing(16), metrics)
+		q := scheduler.NewBoundedQueue(4, metrics)
+		q.Close()
+		batcher := scheduler.NewDynamicBatcher(q, scheduler.DefaultBatchConfig(), reg.ExecuteBatch, metrics)
+		h := NewProxyHandler(q, reg, metrics, batcher)
+
+		rr := httptest.NewRecorder()
+		h.HandleChatCompletions(rr, makeChatRequest(t, context.Background(), false))
+		if rr.Code != http.StatusServiceUnavailable || rr.Header().Get("Retry-After") != "1" {
+			t.Fatalf("expected 503 + Retry-After: 1, got code=%d retry-after=%q body=%s",
+				rr.Code, rr.Header().Get("Retry-After"), rr.Body.String())
+		}
+		if h.inFlightRequests.Load() != 0 || metrics.Snapshot().ActiveRequests != 0 {
+			t.Fatal("expected admission and active counters balanced to 0")
+		}
+	})
+
+	t.Run("all workers saturated returns 503 with Retry-After without breaker failure", func(t *testing.T) {
+		metrics := telemetry.NewMetricsCollector()
+		reg := cluster.NewClusterRegistry(router.NewHashRing(16), metrics)
+		w := cluster.NewWorkerNode("Worker-1", "http://127.0.0.1:9999", 1, false)
+		reg.RegisterWorker(w)
+		if !w.TryIncActive() {
+			t.Fatal("expected to hold single worker slot")
+		}
+		defer w.DecActiveWithOutcome(0, cluster.OutcomeCancelled)
+
+		q := scheduler.NewBoundedQueue(8, metrics)
+		batcher := scheduler.NewDynamicBatcher(q, scheduler.BatchConfig{MaxBatchSize: 1, BatchTimeout: 5 * time.Millisecond}, reg.ExecuteBatch, metrics)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		batcher.Start(ctx)
+		defer batcher.Stop()
+
+		h := NewProxyHandler(q, reg, metrics, batcher)
+		rr := httptest.NewRecorder()
+		h.HandleChatCompletions(rr, makeChatRequest(t, context.Background(), false))
+		if rr.Code != http.StatusServiceUnavailable || rr.Header().Get("Retry-After") != "1" {
+			t.Fatalf("expected 503 + Retry-After: 1 on saturated workers, got code=%d retry-after=%q body=%s",
+				rr.Code, rr.Header().Get("Retry-After"), rr.Body.String())
+		}
+		if w.Breaker.State() != cluster.StateHealthy {
+			t.Fatalf("expected healthy breaker on worker saturation, got %s", w.Breaker.State())
+		}
+		if h.inFlightRequests.Load() != 0 || metrics.Snapshot().ActiveRequests != 0 {
+			t.Fatal("expected admission and active counters balanced to 0")
+		}
+	})
+
+	t.Run("no available workers returns 503 with Retry-After", func(t *testing.T) {
+		metrics := telemetry.NewMetricsCollector()
+		reg := cluster.NewClusterRegistry(router.NewHashRing(16), metrics)
+		q := scheduler.NewBoundedQueue(8, metrics)
+		batcher := scheduler.NewDynamicBatcher(q, scheduler.BatchConfig{MaxBatchSize: 1, BatchTimeout: 5 * time.Millisecond}, reg.ExecuteBatch, metrics)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		batcher.Start(ctx)
+		defer batcher.Stop()
+
+		h := NewProxyHandler(q, reg, metrics, batcher)
+		rr := httptest.NewRecorder()
+		h.HandleChatCompletions(rr, makeChatRequest(t, context.Background(), false))
+		if rr.Code != http.StatusServiceUnavailable || rr.Header().Get("Retry-After") != "1" {
+			t.Fatalf("expected 503 + Retry-After: 1 on empty cluster, got code=%d retry-after=%q body=%s",
+				rr.Code, rr.Header().Get("Retry-After"), rr.Body.String())
+		}
+		if h.inFlightRequests.Load() != 0 || metrics.Snapshot().ActiveRequests != 0 {
+			t.Fatal("expected admission and active counters balanced to 0")
+		}
+	})
+
+	t.Run("streaming saturated worker emits 200 SSE error without DONE or breaker failure", func(t *testing.T) {
+		metrics := telemetry.NewMetricsCollector()
+		reg := cluster.NewClusterRegistry(router.NewHashRing(16), metrics)
+		w := cluster.NewWorkerNode("Worker-1", "http://127.0.0.1:9999", 1, false)
+		reg.RegisterWorker(w)
+		if !w.TryIncActive() {
+			t.Fatal("expected to hold single worker slot")
+		}
+
+		q := scheduler.NewBoundedQueue(8, metrics)
+		batcher := scheduler.NewDynamicBatcher(q, scheduler.BatchConfig{MaxBatchSize: 1, BatchTimeout: 5 * time.Millisecond}, reg.ExecuteBatch, metrics)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		batcher.Start(ctx)
+		defer batcher.Stop()
+
+		h := NewProxyHandler(q, reg, metrics, batcher)
+		rr := &countingFlushRecorder{ResponseRecorder: httptest.NewRecorder()}
+		h.HandleChatCompletions(rr, makeChatRequest(t, context.Background(), true))
+
+		if rr.writeHeaderCalls != 1 || rr.Code != http.StatusOK {
+			t.Fatalf("expected single 200 SSE header commit, got calls=%d code=%d body=%s",
+				rr.writeHeaderCalls, rr.Code, rr.Body.String())
+		}
+		if ct := rr.Header().Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
+			t.Fatalf("expected Content-Type text/event-stream, got %q", ct)
+		}
+		if ra := rr.Header().Get("Retry-After"); ra != "" {
+			t.Fatalf("expected no Retry-After header after SSE commit, got %q", ra)
+		}
+		body := rr.Body.String()
+		if !strings.Contains(body, `"error":`) || !strings.Contains(body, cluster.ErrWorkerOverloaded.Error()) {
+			t.Fatalf("expected SSE error payload containing ErrWorkerOverloaded, got %s", body)
+		}
+		if strings.Contains(body, "data: [DONE]") {
+			t.Fatalf("did not expect data: [DONE] on streaming overload error, got %s", body)
+		}
+		if w.Breaker.State() != cluster.StateHealthy {
+			t.Fatalf("expected healthy breaker on streaming worker saturation, got %s", w.Breaker.State())
+		}
+		if w.Snapshot().ActiveRequests != 1 {
+			t.Fatalf("expected only held worker slot active (1), got %d", w.Snapshot().ActiveRequests)
+		}
+		w.DecActiveWithOutcome(0, cluster.OutcomeCancelled)
+		if w.Snapshot().ActiveRequests != 0 {
+			t.Fatalf("expected worker active=0 after releasing held slot, got %d", w.Snapshot().ActiveRequests)
+		}
+		if h.inFlightRequests.Load() != 0 || metrics.Snapshot().ActiveRequests != 0 {
+			t.Fatal("expected admission and active counters balanced to 0")
+		}
+	})
+}
+
+func TestHandleChatCompletionsConcurrentAdmissionLimit(t *testing.T) {
+	const limit = 4
+	const contenders = 32
+
+	entered := make(chan struct{}, contenders)
+	release := make(chan struct{})
+	var active atomic.Int64
+	var peak atomic.Int64
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		curr := active.Add(1)
+		for {
+			prev := peak.Load()
+			if curr <= prev || peak.CompareAndSwap(prev, curr) {
+				break
+			}
+		}
+		entered <- struct{}{}
+		<-release
+		active.Add(-1)
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"ok","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hi"}}],"usage":{"completion_tokens":1}}`))
+	}))
+	var releaseOnce sync.Once
+	releaseFn := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(func() {
+		releaseFn()
+		srv.Close()
+	})
+
+	metrics := telemetry.NewMetricsCollector()
+	reg := cluster.NewClusterRegistry(router.NewHashRing(16), metrics)
+	worker := cluster.NewWorkerNode("Worker-1", srv.URL, 64, false)
+	reg.RegisterWorker(worker)
+	q := scheduler.NewBoundedQueue(64, metrics)
+	batcher := scheduler.NewDynamicBatcher(q, scheduler.BatchConfig{
+		MaxBatchSize:       1,
+		BatchTimeout:       5 * time.Millisecond,
+		MaxInFlightBatches: limit,
+	}, reg.ExecuteBatch, metrics)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	batcher.Start(ctx)
+	defer batcher.Stop()
+
+	h := NewProxyHandler(q, reg, metrics, batcher)
+	h.SetMaxInFlightRequests(limit)
+
+	ready := make(chan struct{}, contenders)
+	start := make(chan struct{})
+	rejected := make(chan *httptest.ResponseRecorder, contenders)
+	admitted := make(chan *httptest.ResponseRecorder, contenders)
+
+	// Pre-build requests before barrier so contenders race directly on HandleChatCompletions.
+	reqs := make([]*http.Request, contenders)
+	for i := 0; i < contenders; i++ {
+		reqs[i] = makeChatRequest(t, context.Background(), false)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(contenders)
+	for i := 0; i < contenders; i++ {
+		go func(r *http.Request) {
+			defer wg.Done()
+			rr := httptest.NewRecorder()
+			ready <- struct{}{}
+			<-start
+			h.HandleChatCompletions(rr, r)
+			if rr.Code == http.StatusOK {
+				admitted <- rr
+			} else {
+				rejected <- rr
+			}
+		}(reqs[i])
+	}
+
+	for i := 0; i < contenders; i++ {
+		select {
+		case <-ready:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for contender %d to reach barrier", i+1)
+		}
+	}
+	close(start)
+
+	// Hold all admitted handlers open until every contender has attempted admission.
+	for i := 0; i < limit; i++ {
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			releaseFn()
+			t.Fatalf("timed out waiting for admitted request %d to reach upstream", i+1)
+		}
+	}
+
+	wantRejected := contenders - limit
+	for i := 0; i < wantRejected; i++ {
+		select {
+		case rr := <-rejected:
+			if rr.Code != http.StatusTooManyRequests {
+				t.Errorf("rejected request got status %d, want 429 (body=%s)", rr.Code, rr.Body.String())
+			}
+			if got := rr.Header().Get("Retry-After"); got != "1" {
+				t.Errorf("rejected request got Retry-After=%q, want 1", got)
+			}
+			if !strings.Contains(rr.Body.String(), "admission_limit_exceeded") {
+				t.Errorf("rejected request missing admission_limit_exceeded code: %s", rr.Body.String())
+			}
+		case <-time.After(2 * time.Second):
+			releaseFn()
+			t.Fatalf("timed out waiting for rejected contender %d/%d", i+1, wantRejected)
+		}
+	}
+
+	if got := h.inFlightRequests.Load(); got != limit {
+		t.Fatalf("expected inFlightRequests=%d while admitted handlers held open, got %d", limit, got)
+	}
+	if got := peak.Load(); got != limit {
+		t.Fatalf("expected peak upstream concurrency=%d, got %d", limit, got)
+	}
+
+	releaseFn()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wg.Wait()
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("contenders did not finish after releasing admitted handlers")
+	}
+
+	if got := len(admitted); got != limit {
+		t.Fatalf("expected exactly %d admitted 200 responses, got %d", limit, got)
+	}
+	if got := len(rejected); got != 0 {
+		t.Fatalf("expected zero extra non-200 responses, got %d", got)
+	}
+	if got := peak.Load(); got > limit {
+		t.Fatalf("admission limit exceeded: peak upstream concurrency=%d > %d", got, limit)
+	}
+	if got := h.inFlightRequests.Load(); got != 0 {
+		t.Fatalf("expected inFlightRequests=0 after all handlers completed, got %d", got)
+	}
+	if snap := metrics.Snapshot(); snap.ActiveRequests != 0 {
+		t.Fatalf("expected metrics ActiveRequests=0, got %d", snap.ActiveRequests)
+	}
+	if ws := worker.Snapshot(); ws.ActiveRequests != 0 {
+		t.Fatalf("expected worker ActiveRequests=0, got %d", ws.ActiveRequests)
+	}
 }

@@ -3323,3 +3323,137 @@ func TestIsRetryableUpstreamErrorURLError(t *testing.T) {
 		})
 	}
 }
+
+func TestSelectWorkerSkipsSaturatedAndReturnsOverloaded(t *testing.T) {
+	strategies := []string{"prefix-hash", "round-robin", "random"}
+	for _, strategy := range strategies {
+		t.Run(strategy, func(t *testing.T) {
+			reg := NewClusterRegistry(router.NewHashRing(16), telemetry.NewMetricsCollector())
+			w1 := NewWorkerNode("Worker-1", "http://127.0.0.1:9001", 1, false)
+			w2 := NewWorkerNode("Worker-2", "http://127.0.0.1:9002", 1, false)
+			reg.RegisterWorker(w1)
+			reg.RegisterWorker(w2)
+
+			if !w1.TryIncActive() {
+				t.Fatal("expected w1 slot")
+			}
+			got, err := reg.SelectWorker(42, strategy)
+			if err != nil || got.WorkerID != "Worker-2" {
+				t.Fatalf("expected fallback to Worker-2 when Worker-1 saturated, got w=%v err=%v", got, err)
+			}
+
+			if !w2.TryIncActive() {
+				t.Fatal("expected w2 slot")
+			}
+			if _, err := reg.SelectWorker(42, strategy); !errors.Is(err, ErrWorkerOverloaded) {
+				t.Fatalf("expected ErrWorkerOverloaded when all healthy workers saturated, got %v", err)
+			}
+
+			// When breakers are tripped (not saturated), ErrWorkerOverloaded must not be returned.
+			w1.DecActiveWithOutcome(0, OutcomeCancelled)
+			w2.DecActiveWithOutcome(0, OutcomeCancelled)
+			w1.Breaker.Trip()
+			w2.Breaker.Trip()
+			if _, err := reg.SelectWorker(42, strategy); err == nil || errors.Is(err, ErrWorkerOverloaded) {
+				t.Fatalf("expected unavailable error (not ErrWorkerOverloaded) when all breakers tripped, got %v", err)
+			}
+		})
+	}
+}
+
+func TestExecuteRequestWorkerSaturationDoesNotTripBreakerOrBurnBudget(t *testing.T) {
+	policy := RetryPolicy{
+		MaxAttempts:     2,
+		BaseBackoff:     time.Millisecond,
+		MaxBackoff:      time.Millisecond,
+		MaxRetryRatio:   0,
+		MinRetryReserve: 1,
+		MaxRetryTokens:  1,
+	}
+
+	reg, w1, w2, metrics := newTwoWorkerRetryRegistry(t, statusHandler(http.StatusServiceUnavailable, "busy"), okJSONHandler("ok"), policy)
+	w2.MaxConcurrent = 1
+	prefix := findPrefixForWorker(t, reg, w1.WorkerID)
+
+	// Saturate w2 before sending request 1. w1 returns 503, and retry preflight must
+	// see w2 has no capacity and stop WITHOUT consuming the single retry token.
+	if !w2.TryIncActive() {
+		t.Fatal("expected to hold w2 slot")
+	}
+
+	r1 := &scheduler.Request{ID: "sat-no-budget-burn", PrefixHash: prefix, Prompt: "hi", ResponseChan: make(chan scheduler.StreamChunk, 4), Context: context.Background()}
+	metrics.IncActiveRequests()
+	reg.ExecuteRequest(context.Background(), r1)
+	c1 := <-r1.ResponseChan
+	var upErr *UpstreamError
+	if !errors.As(c1.Err, &upErr) || upErr.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 without retry when sibling saturated, got %+v", c1)
+	}
+	if _, fails, _, _ := breakerSnapshot(w2.Breaker); fails != 0 {
+		t.Fatalf("expected w2 breaker untouched, got fails=%d", fails)
+	}
+
+	// Free w2's slot: the preserved retry token must now allow request 2 to fail over and succeed.
+	w2.DecActiveWithOutcome(0, OutcomeCancelled)
+	r2 := &scheduler.Request{ID: "sat-budget-preserved", PrefixHash: prefix, Prompt: "hi", ResponseChan: make(chan scheduler.StreamChunk, 4), Context: context.Background()}
+	metrics.IncActiveRequests()
+	reg.ExecuteRequest(context.Background(), r2)
+	c2 := <-r2.ResponseChan
+	if c2.Err != nil || c2.Content != "ok" {
+		t.Fatalf("expected preserved retry token to succeed on w2, got %+v", c2)
+	}
+	if metrics.Snapshot().ActiveRequests != 0 || w1.Snapshot().ActiveRequests != 0 || w2.Snapshot().ActiveRequests != 0 {
+		t.Fatal("expected all active counters balanced to 0")
+	}
+}
+
+func TestExecuteRequestRunAttemptOverloadedSkipsBreakerAndKVCache(t *testing.T) {
+	srv := httptest.NewServer(okJSONHandler("unreachable"))
+	defer srv.Close()
+
+	reg := NewClusterRegistry(router.NewHashRing(16), telemetry.NewMetricsCollector())
+	w := NewWorkerNode("Worker-1", srv.URL, 1, false)
+	if !w.TryIncActive() {
+		t.Fatal("expected to saturate worker")
+	}
+	defer w.DecActiveWithOutcome(0, OutcomeCancelled)
+
+	req := &scheduler.Request{ID: "overloaded", PrefixHash: 99, Prompt: "hi", ResponseChan: make(chan scheduler.StreamChunk, 2), Context: context.Background()}
+	emitted := false
+	err := reg.runAttempt(context.Background(), w, req, time.Now(), &emitted)
+	if !errors.Is(err, ErrWorkerOverloaded) {
+		t.Fatalf("expected ErrWorkerOverloaded, got %v", err)
+	}
+	if state, fails, _, _ := breakerSnapshot(w.Breaker); state != StateHealthy || fails != 0 {
+		t.Fatalf("expected breaker untouched, got (%s, %d)", state, fails)
+	}
+	if ws := w.Snapshot(); ws.ActiveRequests != 1 || ws.TotalRequests != 1 {
+		t.Fatalf("expected active=1 total=1 unchanged, got %+v", ws)
+	}
+	if w.CheckKVCache(99) {
+		t.Fatal("expected KV cache untouched when slot acquisition fails")
+	}
+}
+
+func TestClusterRegistrySetMaxConnsPerHost(t *testing.T) {
+	reg := NewClusterRegistry(router.NewHashRing(16), telemetry.NewMetricsCollector())
+	tr0 := reg.inferenceClient.Transport.(*http.Transport)
+	if tr0.MaxConnsPerHost != 0 {
+		t.Fatalf("expected default MaxConnsPerHost=0, got %d", tr0.MaxConnsPerHost)
+	}
+
+	reg.SetMaxConnsPerHost(8)
+	tr1 := reg.inferenceClient.Transport.(*http.Transport)
+	if tr1.MaxConnsPerHost != 8 {
+		t.Fatalf("expected MaxConnsPerHost=8, got %d", tr1.MaxConnsPerHost)
+	}
+	if tr0.MaxConnsPerHost != 0 {
+		t.Fatal("expected prior transport instance not mutated in place")
+	}
+
+	reg.SetMaxConnsPerHost(-5)
+	tr2 := reg.inferenceClient.Transport.(*http.Transport)
+	if tr2.MaxConnsPerHost != 0 {
+		t.Fatalf("expected negative MaxConnsPerHost clamped to 0, got %d", tr2.MaxConnsPerHost)
+	}
+}

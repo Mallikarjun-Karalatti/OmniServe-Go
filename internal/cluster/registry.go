@@ -173,9 +173,10 @@ func isRetryableUpstreamError(err error, retryTimeout bool) bool {
 			return false
 		}
 	}
-	if errors.Is(err, ErrWorkerUnavailable) {
-		// Selected worker tripped its breaker or was marked unavailable between
-		// worker selection and HTTP dispatch; no request bytes were sent.
+	if errors.Is(err, ErrWorkerUnavailable) || errors.Is(err, ErrWorkerOverloaded) {
+		// Selected worker tripped its breaker, was marked unavailable, or reached
+		// MaxConcurrent between worker selection and HTTP dispatch; no request bytes
+		// were sent.
 		return true
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
@@ -205,6 +206,7 @@ var (
 	ErrNoAvailableWorkers        = errors.New("no healthy inference workers available in cluster")
 	ErrWorkerNotFound            = errors.New("worker not found")
 	ErrWorkerUnavailable         = errors.New("circuit breaker open / unavailable")
+	ErrWorkerOverloaded          = errors.New("all healthy inference workers are at concurrency capacity")
 	ErrNilResponseChan           = errors.New("request response channel is nil")
 	ErrMalformedUpstreamResponse = errors.New("malformed upstream chat completion response")
 	ErrUpstreamResponseTooLarge  = errors.New("upstream response exceeded maximum allowed size")
@@ -257,6 +259,7 @@ type ClusterRegistry struct {
 	ring             *router.HashRing
 	metrics          *telemetry.MetricsCollector
 	httpClient       *http.Client // Health checks only.
+	clientMu         sync.RWMutex // Guards inferenceClient replacement (never held with mu/healthMu/retryMu).
 	inferenceClient  *http.Client // Inference forwarding (no total Timeout; per-call context timeout).
 	inferenceTimeout atomic.Int64 // Per-request inference timeout in nanoseconds.
 
@@ -367,6 +370,41 @@ func (c *ClusterRegistry) SetInferenceTimeout(d time.Duration) {
 	c.inferenceTimeout.Store(int64(d))
 }
 
+// SetMaxConnsPerHost configures the optional per-host connection cap on the
+// inference HTTP transport (<= 0 disables the cap, matching the default).
+//
+// WorkerNode.MaxConcurrent is the primary inference execution bound; this
+// transport-level limit is an additional safety control, not a substitute for
+// worker slot accounting.
+func (c *ClusterRegistry) SetMaxConnsPerHost(n int) {
+	if n < 0 {
+		n = 0
+	}
+	c.clientMu.Lock()
+	defer c.clientMu.Unlock()
+
+	var tr http.RoundTripper
+	if c.inferenceClient != nil && c.inferenceClient.Transport != nil {
+		if base, ok := c.inferenceClient.Transport.(*http.Transport); ok {
+			cloned := base.Clone()
+			cloned.MaxConnsPerHost = n
+			tr = cloned
+		} else {
+			tr = c.inferenceClient.Transport
+		}
+	} else if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		cloned := base.Clone()
+		cloned.MaxIdleConnsPerHost = 64
+		cloned.IdleConnTimeout = 90 * time.Second
+		cloned.MaxConnsPerHost = n
+		tr = cloned
+	}
+
+	c.inferenceClient = &http.Client{
+		Transport: tr,
+	}
+}
+
 // RegisterWorker adds a worker node to the registry and updates the hash ring.
 func (c *ClusterRegistry) RegisterWorker(w *WorkerNode) {
 	c.mu.Lock()
@@ -435,14 +473,17 @@ func (c *ClusterRegistry) selectWorkerExcluding(prefixHash uint64, strategy stri
 		return nil, ErrNoAvailableWorkers
 	}
 
+	hasHealthy := false
 	healthyFilter := func(workerID string) bool {
 		if _, skip := excluded[workerID]; skip {
 			return false
 		}
-		if w, ok := c.workers[workerID]; ok {
-			return w.Breaker.IsAvailable()
+		w, ok := c.workers[workerID]
+		if !ok || !w.Breaker.IsAvailable() {
+			return false
 		}
-		return false
+		hasHealthy = true
+		return w.HasCapacity()
 	}
 
 	switch strategy {
@@ -454,6 +495,9 @@ func (c *ClusterRegistry) selectWorkerExcluding(prefixHash uint64, strategy stri
 			}
 		}
 		if len(healthyWorkers) == 0 {
+			if hasHealthy {
+				return nil, ErrWorkerOverloaded
+			}
 			return nil, ErrNoAvailableWorkers
 		}
 		return healthyWorkers[rand.Intn(len(healthyWorkers))], nil
@@ -466,6 +510,9 @@ func (c *ClusterRegistry) selectWorkerExcluding(prefixHash uint64, strategy stri
 			}
 		}
 		if len(healthyWorkers) == 0 {
+			if hasHealthy {
+				return nil, ErrWorkerOverloaded
+			}
 			return nil, ErrNoAvailableWorkers
 		}
 		idx := atomic.AddUint64(&c.roundRobinIdx, 1) % uint64(len(healthyWorkers))
@@ -474,6 +521,9 @@ func (c *ClusterRegistry) selectWorkerExcluding(prefixHash uint64, strategy stri
 	default: // "prefix-hash" (default KV-cache affinity routing)
 		workerID, err := c.ring.GetWorker(prefixHash, healthyFilter)
 		if err != nil {
+			if hasHealthy {
+				return nil, ErrWorkerOverloaded
+			}
 			return nil, err
 		}
 		w, ok := c.workers[workerID]
@@ -485,7 +535,8 @@ func (c *ClusterRegistry) selectWorkerExcluding(prefixHash uint64, strategy stri
 }
 
 // hasAvailableWorkerExcluding reports whether at least one non-excluded worker
-// has an available circuit breaker without advancing round-robin or invoking random selection.
+// has an available circuit breaker and concurrency capacity without advancing
+// round-robin or invoking random selection.
 func (c *ClusterRegistry) hasAvailableWorkerExcluding(excluded map[string]struct{}) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -494,7 +545,7 @@ func (c *ClusterRegistry) hasAvailableWorkerExcluding(excluded map[string]struct
 		if _, skip := excluded[w.WorkerID]; skip {
 			continue
 		}
-		if w.Breaker.IsAvailable() {
+		if w.Breaker.IsAvailable() && w.HasCapacity() {
 			return true
 		}
 	}
@@ -821,8 +872,13 @@ func (c *ClusterRegistry) runAttempt(
 		return fmt.Errorf("worker %s: %w", worker.WorkerID, ErrWorkerUnavailable)
 	}
 
+	// Atomically acquire a worker concurrency slot. Local saturation must never
+	// count as a breaker failure or mutate KV cache.
+	if !worker.TryIncActive() {
+		return fmt.Errorf("worker %s: %w", worker.WorkerID, ErrWorkerOverloaded)
+	}
+
 	req.WorkerID = worker.WorkerID
-	worker.IncActive()
 
 	defer func() {
 		switch {
@@ -1093,7 +1149,9 @@ func (c *ClusterRegistry) doUpstreamRequest(
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", accept)
 
+	c.clientMu.RLock()
 	client := c.inferenceClient
+	c.clientMu.RUnlock()
 	if client == nil {
 		client = http.DefaultClient
 	}

@@ -12,17 +12,23 @@ import (
 // ErrNilBatchHandler is sent to queued requests if a DynamicBatcher runs with a nil handler.
 var ErrNilBatchHandler = errors.New("batch handler is nil")
 
+// defaultMaxInFlightBatches bounds concurrent batch handler executions so BoundedQueue
+// continues applying backpressure when downstream workers are slow.
+const defaultMaxInFlightBatches = 4
+
 // BatchConfig defines the timing and sizing bounds for dynamic batching.
 type BatchConfig struct {
-	MaxBatchSize int           // Maximum items in a batch (e.g., 16 or 32)
-	BatchTimeout time.Duration // Maximum wait time before dispatching (e.g., 8–15ms)
+	MaxBatchSize       int           // Maximum items in a batch (e.g., 16 or 32)
+	BatchTimeout       time.Duration // Maximum wait time before dispatching (e.g., 8–15ms)
+	MaxInFlightBatches int           // Maximum concurrently executing batch handlers (<= 0 defaults to 4; construction-time only)
 }
 
 // DefaultBatchConfig returns standard production defaults.
 func DefaultBatchConfig() BatchConfig {
 	return BatchConfig{
-		MaxBatchSize: 16,
-		BatchTimeout: 10 * time.Millisecond,
+		MaxBatchSize:       16,
+		BatchTimeout:       10 * time.Millisecond,
+		MaxInFlightBatches: defaultMaxInFlightBatches,
 	}
 }
 
@@ -57,6 +63,7 @@ type DynamicBatcher struct {
 	config   BatchConfig
 
 	slicePool sync.Pool
+	sem       chan struct{} // Fixed-capacity semaphore bounding concurrent batch handler executions.
 
 	lifecycleMu    sync.Mutex
 	state          batcherState
@@ -82,12 +89,16 @@ func NewDynamicBatcher(
 	if config.BatchTimeout <= 0 {
 		config.BatchTimeout = 10 * time.Millisecond
 	}
+	if config.MaxInFlightBatches <= 0 {
+		config.MaxInFlightBatches = defaultMaxInFlightBatches
+	}
 
 	b := &DynamicBatcher{
 		queue:   queue,
 		config:  config,
 		handler: handler,
 		metrics: metrics,
+		sem:     make(chan struct{}, config.MaxInFlightBatches),
 		stopCh:  make(chan struct{}),
 		doneCh:  make(chan struct{}),
 		state:   stateIdle,
@@ -222,6 +233,21 @@ func resetTimer(timer *time.Timer, d time.Duration) {
 	timer.Reset(d)
 }
 
+func (b *DynamicBatcher) acquireSlot(parentCtx context.Context) bool {
+	select {
+	case b.sem <- struct{}{}:
+		return true
+	case <-parentCtx.Done():
+		return false
+	case <-b.stopCh:
+		return false
+	}
+}
+
+func (b *DynamicBatcher) releaseSlot() {
+	<-b.sem
+}
+
 // runLoop is the continuous collection and dispatch loop.
 func (b *DynamicBatcher) runLoop(parentCtx context.Context) {
 	defer b.loopWG.Done()
@@ -237,23 +263,35 @@ func (b *DynamicBatcher) runLoop(parentCtx context.Context) {
 		default:
 		}
 
+		// Acquire a dispatch slot BEFORE popping from the queue so accepted requests
+		// remain in BoundedQueue (preserving queue depth and 429 backpressure) while
+		// downstream execution is saturated.
+		if !b.acquireSlot(parentCtx) {
+			b.drainRemaining()
+			return
+		}
+
 		// Step 1: Wait for at least one item from the queue.
 		firstReq := b.queue.PopNowait()
 		if firstReq == nil {
 			select {
 			case <-parentCtx.Done():
+				b.releaseSlot()
 				b.drainRemaining()
 				return
 			case <-b.stopCh:
+				b.releaseSlot()
 				b.drainRemaining()
 				return
 			case _, ok := <-b.queue.Notify():
 				if !ok {
+					b.releaseSlot()
 					b.drainRemaining()
 					return
 				}
 				firstReq = b.queue.PopNowait()
 				if firstReq == nil {
+					b.releaseSlot()
 					continue
 				}
 			}
@@ -366,12 +404,14 @@ func (b *DynamicBatcher) runLoop(parentCtx context.Context) {
 }
 
 // dispatchBatch emits the batch to the handler and recycles the slice back to sync.Pool.
+// It takes ownership of one slot from b.sem and always releases it (including on panic).
 // It must only be called from runLoop so dispatchWG.Add(1) always happens before
 // loopWG.Wait() returns.
 func (b *DynamicBatcher) dispatchBatch(batch []*Request, batchPtr *[]*Request) {
 	if len(batch) == 0 {
 		*batchPtr = batch[:0]
 		b.slicePool.Put(batchPtr)
+		b.releaseSlot()
 		return
 	}
 
@@ -384,6 +424,7 @@ func (b *DynamicBatcher) dispatchBatch(batch []*Request, batchPtr *[]*Request) {
 	b.dispatchWG.Add(1)
 	go func(items []*Request, ptr *[]*Request) {
 		defer b.dispatchWG.Done()
+		defer b.releaseSlot()
 		defer func() {
 			// Zero out references to avoid memory leaks before returning to pool.
 			for i := range items {
@@ -435,6 +476,8 @@ func (b *DynamicBatcher) drainRemaining() {
 			return
 		}
 
+		// Bound concurrency during shutdown draining as well.
+		b.sem <- struct{}{}
 		b.dispatchBatch(batch, batchPtr)
 	}
 }
