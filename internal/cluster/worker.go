@@ -136,6 +136,7 @@ type WorkerNode struct {
 	latencySum       float64
 	latencyCount     int64
 	simulatedFailure bool
+	draining         atomic.Bool // Administrative drain flag, independent of circuit breaker.
 
 	// KV-Cache tracking
 	kvMu    sync.RWMutex
@@ -176,6 +177,18 @@ func (w *WorkerNode) StoreKVCache(prefixHash uint64) {
 	w.kvMu.Lock()
 	defer w.kvMu.Unlock()
 	w.kvCache[prefixHash] = time.Now()
+}
+
+// SetDraining updates the administrative drain flag independently of circuit-breaker
+// health state. A draining worker stops accepting new selections while allowing
+// in-flight requests to complete.
+func (w *WorkerNode) SetDraining(draining bool) {
+	w.draining.Store(draining)
+}
+
+// IsDraining reports whether the worker is administratively draining.
+func (w *WorkerNode) IsDraining() bool {
+	return w.draining.Load()
 }
 
 // HasCapacity reports whether the worker can accept another concurrent request.
@@ -374,5 +387,6 @@ func (w *WorkerNode) Snapshot() telemetry.WorkerSnapshot {
 		KVCacheHitRatio:  math.Round(kvRatio*1000) / 1000,
 		AverageLatencyMs: math.Round(avgLatency*10) / 10,
 		CircuitTripped:   w.Breaker.IsTripped(),
+		Draining:         w.draining.Load(),
 	}
 }

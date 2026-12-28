@@ -2,9 +2,11 @@ package cluster
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -490,5 +492,62 @@ func TestWorkerTryIncActiveConcurrentNeverOversubscribes(t *testing.T) {
 	}
 	if snap := w.Snapshot(); snap.ActiveRequests != 0 {
 		t.Fatalf("expected active=0 after releases, got %d", snap.ActiveRequests)
+	}
+}
+
+func TestWorkerDrainingIndependentOfBreakerAndSerializedInSnapshot(t *testing.T) {
+	w := NewWorkerNode("Worker-1", "http://127.0.0.1:9001", 16, true)
+	if w.IsDraining() || w.Snapshot().Draining {
+		t.Fatal("expected draining=false by default")
+	}
+
+	// JSON serialization must always emit explicit "draining":false/true (no omitempty).
+	rawFalse, err := json.Marshal(w.Snapshot())
+	if err != nil {
+		t.Fatalf("marshal snapshot false: %v", err)
+	}
+	if !strings.Contains(string(rawFalse), `"draining":false`) {
+		t.Fatalf("expected explicit draining:false in snapshot JSON, got %s", string(rawFalse))
+	}
+
+	w.SetDraining(true)
+	if !w.IsDraining() || !w.Snapshot().Draining {
+		t.Fatal("expected draining=true after SetDraining(true)")
+	}
+	rawTrue, err := json.Marshal(w.Snapshot())
+	if err != nil {
+		t.Fatalf("marshal snapshot true: %v", err)
+	}
+	if !strings.Contains(string(rawTrue), `"draining":true`) {
+		t.Fatalf("expected explicit draining:true in snapshot JSON, got %s", string(rawTrue))
+	}
+
+	// Breaker operations and Ping must never clear draining.
+	w.Breaker.RecordFailure()
+	w.Breaker.RecordFailure()
+	if !w.IsDraining() || w.Breaker.State() != StateDegraded {
+		t.Fatalf("expected degraded+draining, got state=%s draining=%v", w.Breaker.State(), w.IsDraining())
+	}
+	w.Breaker.Trip()
+	if !w.IsDraining() || w.Breaker.State() != StateDead {
+		t.Fatalf("expected dead+draining, got state=%s draining=%v", w.Breaker.State(), w.IsDraining())
+	}
+	if !w.Ping(context.Background(), http.DefaultClient) || !w.IsDraining() {
+		t.Fatal("expected mock Ping to preserve draining=true")
+	}
+	w.SetSimulatedFailure(false)
+	if !w.IsDraining() || w.Breaker.State() != StateHealthy {
+		t.Fatalf("expected SetSimulatedFailure(false) to preserve draining=true, got state=%s draining=%v",
+			w.Breaker.State(), w.IsDraining())
+	}
+
+	// Undraining must NOT reset a dead breaker back to healthy.
+	w.Breaker.Trip()
+	w.SetDraining(false)
+	if w.IsDraining() {
+		t.Fatal("expected draining=false after undrain")
+	}
+	if w.Breaker.State() != StateDead {
+		t.Fatalf("expected breaker to remain StateDead after undraining, got %s", w.Breaker.State())
 	}
 }

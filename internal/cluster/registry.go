@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -173,10 +174,9 @@ func isRetryableUpstreamError(err error, retryTimeout bool) bool {
 			return false
 		}
 	}
-	if errors.Is(err, ErrWorkerUnavailable) || errors.Is(err, ErrWorkerOverloaded) {
-		// Selected worker tripped its breaker, was marked unavailable, or reached
-		// MaxConcurrent between worker selection and HTTP dispatch; no request bytes
-		// were sent.
+	if errors.Is(err, ErrWorkerUnavailable) || errors.Is(err, ErrWorkerOverloaded) || errors.Is(err, ErrWorkerDraining) {
+		// Selected worker tripped its breaker, was marked unavailable/draining,
+		// or reached MaxConcurrent before HTTP dispatch; no request bytes were sent.
 		return true
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
@@ -208,6 +208,7 @@ var (
 	ErrInvalidWorker             = errors.New("invalid worker")
 	ErrWorkerUnavailable         = errors.New("circuit breaker open / unavailable")
 	ErrWorkerOverloaded          = errors.New("all healthy inference workers are at concurrency capacity")
+	ErrWorkerDraining            = errors.New("worker is draining")
 	ErrNilResponseChan           = errors.New("request response channel is nil")
 	ErrMalformedUpstreamResponse = errors.New("malformed upstream chat completion response")
 	ErrUpstreamResponseTooLarge  = errors.New("upstream response exceeded maximum allowed size")
@@ -406,23 +407,57 @@ func (c *ClusterRegistry) SetMaxConnsPerHost(n int) {
 	}
 }
 
+func validateWorkerURL(rawURL string) error {
+	if rawURL == "" || strings.TrimSpace(rawURL) != rawURL {
+		return fmt.Errorf("%w: empty or padded worker URL", ErrInvalidWorker)
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("%w: malformed worker URL: %v", ErrInvalidWorker, err)
+	}
+	if !strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://") {
+		return fmt.Errorf("%w: worker URL scheme must be http or https", ErrInvalidWorker)
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return fmt.Errorf("%w: worker URL must include a non-empty host", ErrInvalidWorker)
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return fmt.Errorf("%w: worker URL has empty port", ErrInvalidWorker)
+	}
+	if portStr := u.Port(); portStr != "" {
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return fmt.Errorf("%w: invalid worker URL port %q", ErrInvalidWorker, portStr)
+		}
+	}
+	return nil
+}
+
 // TryRegisterWorker validates and registers a worker node in the registry and
 // updates the hash ring. It returns ErrInvalidWorker without acquiring locks or
-// mutating state when w is nil or w.WorkerID is empty/whitespace. Valid IDs are
-// preserved verbatim (not trimmed). Re-registering an existing WorkerID replaces
-// the node in place without creating duplicate list or ring entries.
+// mutating state when w is nil, w.WorkerID is empty/whitespace, or w.URL is not
+// a valid http/https URL with a host and valid optional port. Valid IDs and URLs
+// are preserved verbatim (not rewritten). Re-registering an existing WorkerID
+// replaces the node in place unless the registered worker is draining, in which
+// case ErrWorkerDraining is returned.
 func (c *ClusterRegistry) TryRegisterWorker(w *WorkerNode) error {
 	if w == nil || strings.TrimSpace(w.WorkerID) == "" {
 		return ErrInvalidWorker
+	}
+	if err := validateWorkerURL(w.URL); err != nil {
+		return err
 	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if _, exists := c.workers[w.WorkerID]; exists {
+	if existing, exists := c.workers[w.WorkerID]; exists {
+		if existing.IsDraining() {
+			return fmt.Errorf("worker %s: %w", w.WorkerID, ErrWorkerDraining)
+		}
 		c.workers[w.WorkerID] = w
-		for i, existing := range c.workerList {
-			if existing.WorkerID == w.WorkerID {
+		for i, existingItem := range c.workerList {
+			if existingItem.WorkerID == w.WorkerID {
 				c.workerList[i] = w
 				break
 			}
@@ -520,7 +555,7 @@ func (c *ClusterRegistry) selectWorkerExcluding(prefixHash uint64, strategy stri
 			return false
 		}
 		w, ok := c.workers[workerID]
-		if !ok || !w.Breaker.IsAvailable() {
+		if !ok || w.IsDraining() || !w.Breaker.IsAvailable() {
 			return false
 		}
 		hasHealthy = true
@@ -565,6 +600,9 @@ func (c *ClusterRegistry) selectWorkerExcluding(prefixHash uint64, strategy stri
 			if hasHealthy {
 				return nil, ErrWorkerOverloaded
 			}
+			if errors.Is(err, router.ErrNoHealthyWorkers) {
+				return nil, ErrNoAvailableWorkers
+			}
 			return nil, err
 		}
 		w, ok := c.workers[workerID]
@@ -576,8 +614,8 @@ func (c *ClusterRegistry) selectWorkerExcluding(prefixHash uint64, strategy stri
 }
 
 // hasAvailableWorkerExcluding reports whether at least one non-excluded worker
-// has an available circuit breaker and concurrency capacity without advancing
-// round-robin or invoking random selection.
+// is not draining, has an available circuit breaker, and has concurrency capacity
+// without advancing round-robin or invoking random selection.
 func (c *ClusterRegistry) hasAvailableWorkerExcluding(excluded map[string]struct{}) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -586,11 +624,94 @@ func (c *ClusterRegistry) hasAvailableWorkerExcluding(excluded map[string]struct
 		if _, skip := excluded[w.WorkerID]; skip {
 			continue
 		}
-		if w.Breaker.IsAvailable() && w.HasCapacity() {
+		if !w.IsDraining() && w.Breaker.IsAvailable() && w.HasCapacity() {
 			return true
 		}
 	}
 	return false
+}
+
+// SetWorkerDraining sets or clears the administrative drain flag on a registered
+// worker without modifying its circuit-breaker state. The flag update occurs
+// while holding c.mu.RLock so it applies to the currently registered pointer.
+func (c *ClusterRegistry) SetWorkerDraining(workerID string, draining bool) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	w, exists := c.workers[workerID]
+	if !exists {
+		return ErrWorkerNotFound
+	}
+	w.SetDraining(draining)
+	return nil
+}
+
+// DrainWorker marks the currently registered worker pointer as draining, releases
+// the registry lock, and waits until its ActiveRequests reaches zero or ctx expires.
+// If ActiveRequests is already zero, DrainWorker completes immediately (even if
+// ctx is already cancelled). When ActiveRequests > 0 and ctx expires or is
+// cancelled, it returns ctx.Err(), leaves the worker marked draining, and never
+// unregisters it. When unregister is true and ActiveRequests reaches zero, it
+// removes the worker only if the registry still maps workerID to the exact
+// captured pointer.
+func (c *ClusterRegistry) DrainWorker(ctx context.Context, workerID string, unregister bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	c.mu.Lock()
+	w, exists := c.workers[workerID]
+	if !exists {
+		c.mu.Unlock()
+		return ErrWorkerNotFound
+	}
+	w.SetDraining(true)
+	c.mu.Unlock()
+
+	maybeUnregister := func() {
+		if !unregister {
+			return
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		current, ok := c.workers[workerID]
+		if !ok || current != w {
+			return
+		}
+		delete(c.workers, workerID)
+		capHint := len(c.workerList) - 1
+		if capHint < 0 {
+			capHint = 0
+		}
+		newList := make([]*WorkerNode, 0, capHint)
+		for _, item := range c.workerList {
+			if item.WorkerID != workerID {
+				newList = append(newList, item)
+			}
+		}
+		c.workerList = newList
+		c.ring.RemoveWorker(workerID)
+	}
+
+	if atomic.LoadInt64(&w.ActiveRequests) == 0 {
+		maybeUnregister()
+		return nil
+	}
+
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			if atomic.LoadInt64(&w.ActiveRequests) == 0 {
+				maybeUnregister()
+				return nil
+			}
+		}
+	}
 }
 
 // StartHealthChecks starts the background health check loop (ping every 2s by default).
@@ -906,6 +1027,9 @@ func (c *ClusterRegistry) runAttempt(
 	startTime time.Time,
 	emittedChunk *bool,
 ) (execErr error) {
+	if worker.IsDraining() {
+		return fmt.Errorf("worker %s: %w", worker.WorkerID, ErrWorkerDraining)
+	}
 	// Fast-path TOCTOU guard for real workers: if the worker became unavailable
 	// between selection and dispatch, fail over without bumping active/total
 	// counters, mutating KV cache, or recording a breaker failure.
@@ -917,6 +1041,12 @@ func (c *ClusterRegistry) runAttempt(
 	// count as a breaker failure or mutate KV cache.
 	if !worker.TryIncActive() {
 		return fmt.Errorf("worker %s: %w", worker.WorkerID, ErrWorkerOverloaded)
+	}
+	// Re-check draining after slot acquisition to close the select/acquire vs
+	// SetDraining TOCTOU window without touching breaker state or KV cache.
+	if worker.IsDraining() {
+		worker.decrementActiveFloorZero()
+		return fmt.Errorf("worker %s: %w", worker.WorkerID, ErrWorkerDraining)
 	}
 
 	req.WorkerID = worker.WorkerID
