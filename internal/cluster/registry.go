@@ -301,8 +301,9 @@ type ClusterRegistry struct {
 	healthDone           chan struct{}
 	healthWG             sync.WaitGroup
 
-	// Membership revision guarded by c.mu.
+	// Membership revision and epoch guarded by c.mu.
 	lastAppliedRevision uint64
+	lastAppliedEpoch    string
 
 	// Membership sync lifecycle guarded by syncMu. Never hold syncMu with mu, healthMu, clientMu, or retryMu.
 	syncMu          sync.Mutex
@@ -901,6 +902,14 @@ func (c *ClusterRegistry) setSyncError(err error) {
 // are preserved. Changing URL, MaxConcurrent, or IsMock on a draining worker is
 // rejected with ErrWorkerDraining without applying any partial changes.
 func (c *ClusterRegistry) ApplyMembershipSnapshot(members []MemberRecord, revision uint64) error {
+	return c.ApplyMembershipSnapshotForEpoch(members, revision, "")
+}
+
+// ApplyMembershipSnapshotForEpoch behaves like ApplyMembershipSnapshot, and when
+// epoch is non-empty and differs from the previously applied non-empty epoch,
+// atomically resets the revision baseline before reconciling the new snapshot.
+// An ordinary stale snapshot with the same (or empty) epoch is still ignored.
+func (c *ClusterRegistry) ApplyMembershipSnapshotForEpoch(members []MemberRecord, revision uint64, epoch string) error {
 	sorted := make([]MemberRecord, len(members))
 	copy(sorted, members)
 	sort.Slice(sorted, func(i, j int) bool {
@@ -915,7 +924,8 @@ func (c *ClusterRegistry) ApplyMembershipSnapshot(members []MemberRecord, revisi
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if revision <= c.lastAppliedRevision && (revision > 0 || c.lastAppliedRevision > 0) {
+	epochChanged := epoch != "" && c.lastAppliedEpoch != "" && epoch != c.lastAppliedEpoch
+	if !epochChanged && revision <= c.lastAppliedRevision && (revision > 0 || c.lastAppliedRevision > 0) {
 		return nil
 	}
 
@@ -943,6 +953,9 @@ func (c *ClusterRegistry) ApplyMembershipSnapshot(members []MemberRecord, revisi
 		}
 	}
 
+	if epoch != "" {
+		c.lastAppliedEpoch = epoch
+	}
 	c.lastAppliedRevision = revision
 	return nil
 }
@@ -1124,7 +1137,19 @@ func (c *ClusterRegistry) runMembershipSyncLoop(ctx context.Context, cancel cont
 		}
 
 		if needResync {
-			members, rev, err := store.List(ctx)
+			var (
+				members []MemberRecord
+				rev     uint64
+				epoch   string
+				err     error
+			)
+			if es, ok := store.(interface {
+				ListWithEpoch(ctx context.Context) ([]MemberRecord, uint64, string, error)
+			}); ok {
+				members, rev, epoch, err = es.ListWithEpoch(ctx)
+			} else {
+				members, rev, err = store.List(ctx)
+			}
 			if err != nil {
 				if ctx.Err() != nil {
 					return
@@ -1136,7 +1161,7 @@ func (c *ClusterRegistry) runMembershipSyncLoop(ctx context.Context, cancel cont
 				}
 				continue
 			}
-			if err := c.ApplyMembershipSnapshot(members, rev); err != nil {
+			if err := c.ApplyMembershipSnapshotForEpoch(members, rev, epoch); err != nil {
 				// Never mark resync complete or start watching from an unapplied snapshot;
 				// retain last-known-good membership, expose the error, and retry with backoff.
 				c.setSyncError(err)
@@ -1159,7 +1184,7 @@ func (c *ClusterRegistry) runMembershipSyncLoop(ctx context.Context, cancel cont
 				return
 			}
 			c.setSyncError(err)
-			if errors.Is(err, ErrRevisionCompacted) {
+			if errors.Is(err, ErrRevisionCompacted) || errors.Is(err, ErrEpochChanged) {
 				needResync = true
 				attempt = 0
 				continue
