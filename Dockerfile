@@ -15,7 +15,7 @@ RUN mkdir -p /out \
     && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/mockworker ./cmd/mockworker
 
 # Pin to a maintained Alpine minor release (includes BusyBox wget for healthchecks).
-FROM alpine:3.24 AS runtime-base
+FROM alpine:3.25 AS runtime-base
 
 RUN apk add --no-cache ca-certificates \
     && addgroup -S -g 10001 app \
