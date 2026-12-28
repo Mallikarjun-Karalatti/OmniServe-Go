@@ -188,3 +188,26 @@ func TestMetricsUpdateRatesPreservesBehavior(t *testing.T) {
 	}
 	mc.rateMu.Unlock()
 }
+
+func TestMetricsTTFTRingBufferRetention(t *testing.T) {
+	mc := NewMetricsCollector()
+	// Record 1,000 high samples (500ms) followed by 1,000 low samples (10ms)
+	// so the ring buffer must completely overwrite the earlier high samples.
+	for i := 0; i < 1000; i++ {
+		mc.RecordTTFT(500 * time.Millisecond)
+	}
+	for i := 0; i < 1000; i++ {
+		mc.RecordTTFT(10 * time.Millisecond)
+	}
+	snap := mc.Snapshot()
+	if snap.MedianTTFTMs != 10 || snap.P90TTFTMs != 10 || snap.P99TTFTMs != 10 || snap.AverageTTFTMs != 10 {
+		t.Fatalf("expected retained window to be all 10ms, got median=%v p90=%v p99=%v avg=%v",
+			snap.MedianTTFTMs, snap.P90TTFTMs, snap.P99TTFTMs, snap.AverageTTFTMs)
+	}
+	mc.ttftMu.RLock()
+	if mc.ttftCount != 1000 || len(mc.ttftSamples) != 1000 {
+		mc.ttftMu.RUnlock()
+		t.Fatalf("expected fixed ring buffer count=1000 len=1000, got count=%d len=%d", mc.ttftCount, len(mc.ttftSamples))
+	}
+	mc.ttftMu.RUnlock()
+}

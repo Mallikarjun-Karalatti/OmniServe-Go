@@ -809,3 +809,53 @@ func (b *blockingPingRoundTripper) RoundTrip(req *http.Request) (*http.Response,
 	<-b.release
 	return nil, req.Context().Err()
 }
+
+func TestWorkerKVCacheBoundedEvictionAndConcurrency(t *testing.T) {
+	w := NewWorkerNode("Worker-KV", "http://127.0.0.1:9001", 8, true)
+	// Insert past defaultMaxKVCacheEntries (10,000) and verify FIFO eviction + cap.
+	const total = defaultMaxKVCacheEntries + 250
+	for i := 1; i <= total; i++ {
+		w.StoreKVCache(uint64(i))
+	}
+
+	// Re-storing an existing entry must not evict another key.
+	w.StoreKVCache(uint64(total))
+
+	w.kvMu.RLock()
+	size := len(w.kvCache)
+	orderLen := len(w.kvOrder)
+	w.kvMu.RUnlock()
+
+	if size != defaultMaxKVCacheEntries || orderLen != defaultMaxKVCacheEntries {
+		t.Fatalf("expected bounded cache size=%d orderLen=%d, got size=%d orderLen=%d",
+			defaultMaxKVCacheEntries, defaultMaxKVCacheEntries, size, orderLen)
+	}
+	if w.CheckKVCache(1) || w.CheckKVCache(250) {
+		t.Fatal("expected oldest evicted keys to be absent")
+	}
+	if !w.CheckKVCache(251) || !w.CheckKVCache(total) {
+		t.Fatal("expected newest retained keys to be present")
+	}
+
+	// Concurrent reads and writes must stay bounded and race-free.
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			base := uint64(id*5000 + 100000)
+			for i := uint64(0); i < 500; i++ {
+				w.StoreKVCache(base + i)
+				_ = w.CheckKVCache(base + i)
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	w.kvMu.RLock()
+	finalSize := len(w.kvCache)
+	w.kvMu.RUnlock()
+	if finalSize > defaultMaxKVCacheEntries {
+		t.Fatalf("expected final cache size <= %d, got %d", defaultMaxKVCacheEntries, finalSize)
+	}
+}

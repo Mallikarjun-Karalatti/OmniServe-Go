@@ -92,9 +92,11 @@ type MetricsCollector struct {
 	ttftHist        *Histogram
 	queueWait       *Histogram
 
-	// TTFT sliding window reservoir
+	// TTFT fixed-size ring buffer
 	ttftMu      sync.RWMutex
 	ttftSamples []float64
+	ttftHead    int
+	ttftCount   int
 	maxSamples  int
 
 	// Rate tracking (QPS and Token throughput)
@@ -126,7 +128,7 @@ func NewMetricsCollector() *MetricsCollector {
 		ttftHist:        NewHistogram(ttftBuckets),
 		queueWait:       NewHistogram(queueWaitBuckets),
 		lastTick:        time.Now(),
-		ttftSamples:     make([]float64, 0, 1000),
+		ttftSamples:     make([]float64, 1000),
 	}
 	runtime.ReadMemStats(&mc.startMemStats)
 	return mc
@@ -250,16 +252,17 @@ func (m *MetricsCollector) IncMembershipEpochResets() {
 	m.membershipEpochResets.Add(1)
 }
 
-// RecordTTFT records a Time-To-First-Token measurement in milliseconds.
+// RecordTTFT records a Time-To-First-Token measurement in milliseconds using a
+// fixed-size ring buffer so steady-state recording performs zero heap allocations.
 func (m *MetricsCollector) RecordTTFT(duration time.Duration) {
 	ms := float64(duration.Microseconds()) / 1000.0
 	m.ttftHist.Observe(duration.Seconds())
 	m.ttftMu.Lock()
-	if len(m.ttftSamples) >= m.maxSamples {
-		// overwrite earliest
-		m.ttftSamples = m.ttftSamples[1:]
+	m.ttftSamples[m.ttftHead] = ms
+	m.ttftHead = (m.ttftHead + 1) % m.maxSamples
+	if m.ttftCount < m.maxSamples {
+		m.ttftCount++
 	}
-	m.ttftSamples = append(m.ttftSamples, ms)
 	m.ttftMu.Unlock()
 }
 
@@ -354,11 +357,11 @@ func (m *MetricsCollector) Snapshot() Snapshot {
 
 	// TTFT percentiles
 	m.ttftMu.RLock()
-	samplesCount := len(m.ttftSamples)
+	samplesCount := m.ttftCount
 	var median, p90, p99, avg float64
 	if samplesCount > 0 {
 		sorted := make([]float64, samplesCount)
-		copy(sorted, m.ttftSamples)
+		copy(sorted, m.ttftSamples[:samplesCount])
 		m.ttftMu.RUnlock()
 
 		sort.Float64s(sorted)
